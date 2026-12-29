@@ -3300,17 +3300,17 @@ function _getQuotedMediaMessage(
    الملصقات — صورة أو فيديو (مع الصوت)
    منقولة من index.js:
    • الصورة → ملصق ثابت 512×512 (sharp) — *.ملصق قص* يقص لتملأ الملصق
-   • الفيديو → أول 5 ثواني ملصق صوتي أصلي، وإذا فشل: ملصق متحرك + الصوت رسالة منفصلة
+   • الفيديو → أول 25 ثانية ملصق صوتي أصلي، وإذا فشل: ملصق متحرك + الصوت رسالة منفصلة
    يحتاج ffmpeg (npm install ffmpeg-static) أو ffmpeg منصّب بالسيرفر / FFMPEG_PATH
 ========================= */
 
 const STICKER_COOLDOWN_MS = 3000;
 const STICKER_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const STICKER_MAX_VIDEO_BYTES = 15 * 1024 * 1024;
-const STICKER_VIDEO_SECONDS = 5;                 // أقصى مدة (الأطول ينقص لأول 5 ثواني)
+const STICKER_VIDEO_SECONDS = 25;                // أقصى مدة (الأطول ينقص لأول 25 ثانية)
 const STICKER_VIDEO_MAX_OUT_BYTES = 900 * 1024;  // أقصى حجم ملصق متحرك يقبله واتساب (تقريباً)
 const STICKER_FFMPEG_TIMEOUT_MS = 90 * 1000;
-const STICKER_AUDIO_SECONDS = 4.9;               // الصوت أقصر من الفيديو بشوي (يمتص حشو Opus)
+const STICKER_AUDIO_SECONDS = 24.9;              // الصوت أقصر من الفيديو بشوي (يمتص حشو Opus)
 const STICKER_PACK_NAME = 'Sound Sticker';
 const STICKER_PACK_AUTHOR = 'Bot';
 
@@ -3851,7 +3851,7 @@ async function handleSticker(
     if (!found) {
         return reply(
             '🖼️ رد على *صورة* أو *فيديو* واكتب *.ملصق* وأحوله لك ملصق.\n' +
-            '🎞️ الفيديو: أول 5 ثواني ملصق صوتي.\n' +
+            '🎞️ الفيديو: أول 25 ثانية ملصق صوتي.\n' +
             '✂️ *.ملصق قص* يقص لتملأ الملصق كامل.'
         );
     }
