@@ -3632,13 +3632,13 @@ async function stickerDownload(mediaMessage, type, maxBytes) {
 }
 
 // محاولات من الأعلى جودة للأقل لين يدخل الملصق تحت حد الحجم
-// الفريمات ثابتة على 15 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
+// الفريمات ثابتة على 30 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
 const STICKER_VIDEO_TRIES = [
-    { fps: 15, size: 512, q: 50 },
-    { fps: 15, size: 512, q: 35 },
-    { fps: 15, size: 512, q: 25 },
-    { fps: 15, size: 384, q: 20 },
-    { fps: 15, size: 384, q: 10 }
+    { fps: 30, size: 512, q: 50 },
+    { fps: 30, size: 512, q: 35 },
+    { fps: 30, size: 512, q: 25 },
+    { fps: 30, size: 384, q: 20 },
+    { fps: 30, size: 384, q: 10 }
 ];
 
 async function stickerVideoToWebp(inPath, outPath, crop, seconds = STICKER_VIDEO_SECONDS) {
@@ -3670,7 +3670,8 @@ async function stickerVideoToWebp(inPath, outPath, crop, seconds = STICKER_VIDEO
         if (last.length <= STICKER_VIDEO_MAX_OUT_BYTES) return last;
     }
 
-    return last && last.length <= 1024 * 1024 ? last : null;
+    // ما نرفض لو كبير: نرسله ونخلي واتساب يقرر، ولو رفضه يطلع رسالة الفشل
+    return last;
 }
 
 // يطلع صوت أول ثواني الفيديو. ترميز على مرحلتين (ستيريو 64k ثم مونو 32k) لأن مرحلة وحدة
@@ -3772,7 +3773,10 @@ async function handleVideoSticker({ sock, chatId, message, media, crop, reply })
         }
 
         // الطريقة الاحتياطية: ملصق متحرك + الصوت رسالة صوتية بعده
-        await safeSend(sock, chatId, { sticker: webp }, { quoted: message });
+        const stickerSent = await safeSend(sock, chatId, { sticker: webp }, { quoted: message });
+        if (!stickerSent) {
+            return reply('😅 واتساب رفض الملصق (غالباً حجمه كبير)، جرب فيديو أقصر.');
+        }
 
         if (audio) {
             await safeSend(
