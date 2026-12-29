@@ -3632,46 +3632,65 @@ async function stickerDownload(mediaMessage, type, maxBytes) {
 }
 
 // محاولات من الأعلى جودة للأقل لين يدخل الملصق تحت حد الحجم
-// الفريمات ثابتة على 20 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
-const STICKER_VIDEO_TRIES = [
-    { fps: 20, size: 512, q: 50 },
-    { fps: 20, size: 512, q: 35 },
-    { fps: 20, size: 512, q: 25 },
-    { fps: 20, size: 384, q: 20 },
-    { fps: 20, size: 384, q: 10 }
+// نظام تكيّف: أعلى فريمات ممكنة، وكل خطوة تنزل الشي اللي يضمن الحجم
+const STICKER_FPS_MAX = 30;
+const STICKER_FPS_MIN = 15;
+const STICKER_QUALITY_LADDER = [
+    { size: 512, q: 50 },
+    { size: 512, q: 35 },
+    { size: 512, q: 25 },
+    { size: 384, q: 20 },
+    { size: 384, q: 10 },
+    { size: 256, q: 5 },
 ];
 
+async function stickerEncodeOnce(inPath, outPath, crop, seconds, fps, size, q) {
+    const fit = crop
+        ? `scale=${size}:${size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${size}:${size}`
+        : `scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva420p,pad=${size}:${size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
+
+    await runFfmpegCmd([
+        '-i', inPath,
+        '-t', String(seconds),
+        '-an',
+        '-vf', `fps=${fps},${fit}`,
+        '-c:v', 'libwebp',
+        '-loop', '0',
+        '-lossless', '0',
+        '-q:v', String(q),
+        '-compression_level', '6',
+        '-preset', 'default',
+        outPath
+    ]);
+
+    return fs.readFileSync(outPath);
+}
+
 async function stickerVideoToWebp(inPath, outPath, crop, seconds = STICKER_VIDEO_SECONDS) {
-    let last = null;
+    const fits = (b) => b.length <= STICKER_VIDEO_MAX_OUT_BYTES;
 
-    const tries = STICKER_VIDEO_TRIES;
+    // 1) أعلى فريمات وأعلى جودة
+    let buf = await stickerEncodeOnce(inPath, outPath, crop, seconds, STICKER_FPS_MAX, 512, 50);
+    if (fits(buf)) return buf;
 
-    for (const t of tries) {
-        const fit = crop
-            ? `scale=${t.size}:${t.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${t.size}:${t.size}`
-            : `scale=${t.size}:${t.size}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva420p,pad=${t.size}:${t.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
-
-        await runFfmpegCmd([
-            '-i', inPath,
-            '-t', String(seconds),
-            '-an',
-            '-vf', `fps=${t.fps},${fit}`,
-            '-c:v', 'libwebp',
-            '-loop', '0',
-            '-lossless', '0',
-            '-q:v', String(t.q),
-            '-compression_level', '6',
-            '-preset', 'default',
-            outPath
-        ]);
-
-        last = fs.readFileSync(outPath);
-
-        if (last.length <= STICKER_VIDEO_MAX_OUT_BYTES) return last;
+    // 2) ننزل الفريمات بس بالقدر اللي يدخل الحجم (مع هامش 15%)، والجودة تبقى عالية
+    const fpsFit = Math.min(
+        STICKER_FPS_MAX - 1,
+        Math.floor(STICKER_FPS_MAX * (STICKER_VIDEO_MAX_OUT_BYTES * 0.85) / buf.length)
+    );
+    if (fpsFit >= STICKER_FPS_MIN) {
+        buf = await stickerEncodeOnce(inPath, outPath, crop, seconds, fpsFit, 512, 50);
+        if (fits(buf)) return buf;
     }
 
-    // ما نرفض لو كبير: نرسله ونخلي واتساب يقرر، ولو رفضه يطلع رسالة الفشل
-    return last;
+    // 3) آخر حل: الفريمات على الحد الأدنى، ونصغر الجودة والدقة لين يدخل الحجم
+    for (const L of STICKER_QUALITY_LADDER) {
+        buf = await stickerEncodeOnce(inPath, outPath, crop, seconds, STICKER_FPS_MIN, L.size, L.q);
+        if (fits(buf)) return buf;
+    }
+
+    // ما نرفض لو كبير: نرجع آخر نتيجة، وواتساب يقرر (ولو رفضها يطلع رسالة الفشل)
+    return buf;
 }
 
 // يطلع صوت أول ثواني الفيديو. ترميز على مرحلتين (ستيريو 64k ثم مونو 32k) لأن مرحلة وحدة
