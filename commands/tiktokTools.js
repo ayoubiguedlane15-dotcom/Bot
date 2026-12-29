@@ -3632,13 +3632,13 @@ async function stickerDownload(mediaMessage, type, maxBytes) {
 }
 
 // محاولات من الأعلى جودة للأقل لين يدخل الملصق تحت حد الحجم
-// الفريمات ثابتة على 30 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
+// الفريمات ثابتة على 24 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
 const STICKER_VIDEO_TRIES = [
-    { fps: 30, size: 512, q: 50 },
-    { fps: 30, size: 512, q: 35 },
-    { fps: 30, size: 512, q: 25 },
-    { fps: 30, size: 384, q: 20 },
-    { fps: 30, size: 384, q: 10 }
+    { fps: 24, size: 512, q: 50 },
+    { fps: 24, size: 512, q: 35 },
+    { fps: 24, size: 512, q: 25 },
+    { fps: 24, size: 384, q: 20 },
+    { fps: 24, size: 384, q: 10 }
 ];
 
 async function stickerVideoToWebp(inPath, outPath, crop, seconds = STICKER_VIDEO_SECONDS) {
