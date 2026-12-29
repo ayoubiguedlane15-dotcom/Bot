@@ -1,0 +1,38 @@
+{
+  "sessions": [
+    {
+      "number": "447482657541",
+      "folder": "sessions/447482657541",
+      "status": "connected",
+      "linkedAt": 1798113182649,
+      "updatedAt": 1798113219195
+    },
+    {
+      "number": "249128952501",
+      "folder": "sessions/249128952501",
+      "status": "connected",
+      "linkedAt": 1798198448110,
+      "updatedAt": 1798198969398
+    },
+    {
+      "number": "249119036604",
+      "folder": "sessions/249119036604",
+      "status": "connected",
+      "linkedAt": 1798288679568,
+      "updatedAt": 1798290910000
+    },
+    {
+      "number": "201062330821",
+      "folder": "sessions/201062330821",
+      "status": "connected",
+      "linkedAt": 1798320638283,
+      "updatedAt": 1798320700788
+    }
+  ],
+  "lastLinkAttempt": 1798336435657,
+  "primaryOverride": {
+    "folder": "sessions/249900588263",
+    "number": "249900588263",
+    "promotedAt": 1796488545746
+  }
+}
