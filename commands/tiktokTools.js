@@ -3310,9 +3310,12 @@ async function handleLinkDownload(
             caption: `📎 أرسلت الفيديو كملف للحفاظ على جودته الأصلية وتفادي مشاكل التشغيل.\n🎬 ${title}`
         };
 
+        // انستقرام يرسل كفيديو عادي، وإذا فشل الإرسال يرجع يرسله كملف.
+        const isInstagram = INSTAGRAM_URL_PATTERN.test(url);
+
         // لا نعيد ترميز الفيديو مطلقًا حتى لا تنخفض الجودة.
         // نرسل الترميزات/الدقات الأكثر عرضة لمشاكل التشغيل كملف، والباقي كفيديو عادي.
-        if (shouldSendLinkVideoAsDocument(media.buffer)) {
+        if (!isInstagram && shouldSendLinkVideoAsDocument(media.buffer)) {
             await safeSend(
                 sock,
                 chatId,
