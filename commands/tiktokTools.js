@@ -3632,24 +3632,28 @@ async function stickerDownload(mediaMessage, type, maxBytes) {
 }
 
 // محاولات من الأعلى جودة للأقل لين يدخل الملصق تحت حد الحجم
+// الفريمات ثابتة على 15 (عشان الحركة ما تتقطع)، والتصغير يكون بالدقة والجودة بس
 const STICKER_VIDEO_TRIES = [
     { fps: 15, size: 512, q: 50 },
-    { fps: 12, size: 512, q: 35 },
-    { fps: 10, size: 512, q: 25 },
-    { fps: 8, size: 384, q: 20 }
+    { fps: 15, size: 512, q: 35 },
+    { fps: 15, size: 512, q: 25 },
+    { fps: 15, size: 384, q: 20 },
+    { fps: 15, size: 384, q: 10 }
 ];
 
-async function stickerVideoToWebp(inPath, outPath, crop) {
+async function stickerVideoToWebp(inPath, outPath, crop, seconds = STICKER_VIDEO_SECONDS) {
     let last = null;
 
-    for (const t of STICKER_VIDEO_TRIES) {
+    const tries = STICKER_VIDEO_TRIES;
+
+    for (const t of tries) {
         const fit = crop
             ? `scale=${t.size}:${t.size}:force_original_aspect_ratio=increase:flags=lanczos,crop=${t.size}:${t.size}`
             : `scale=${t.size}:${t.size}:force_original_aspect_ratio=decrease:flags=lanczos,format=yuva420p,pad=${t.size}:${t.size}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
 
         await runFfmpegCmd([
             '-i', inPath,
-            '-t', String(STICKER_VIDEO_SECONDS),
+            '-t', String(seconds),
             '-an',
             '-vf', `fps=${t.fps},${fit}`,
             '-c:v', 'libwebp',
@@ -3735,7 +3739,8 @@ async function handleVideoSticker({ sock, chatId, message, media, crop, reply })
         let audio = null;
 
         await runHeavyJob(async () => {
-            rawWebp = await stickerVideoToWebp(inPath, webpPath, crop);
+            const clipSeconds = Math.max(1, Math.min(Math.ceil(Number(media.seconds) || STICKER_VIDEO_SECONDS), STICKER_VIDEO_SECONDS));
+            rawWebp = await stickerVideoToWebp(inPath, webpPath, crop, clipSeconds);
 
             if (rawWebp) {
                 audio = await stickerExtractAudio(inPath, audioPath);
