@@ -3299,7 +3299,7 @@ function _getQuotedMediaMessage(
 /* =========================
    الملصقات — صورة أو فيديو (مع الصوت)
    منقولة من index.js:
-   • الصورة → ملصق ثابت 512×512 (sharp) — *.ملصق قص* يقص لتملأ الملصق
+   • الصورة → ملصق ثابت 512×512 (sharp) — يقص الصورة لتملأ الملصق
    • الفيديو → أول 25 ثانية ملصق صوتي أصلي، وإذا فشل: ملصق متحرك + الصوت رسالة منفصلة
    يحتاج ffmpeg (npm install ffmpeg-static) أو ffmpeg منصّب بالسيرفر / FFMPEG_PATH
 ========================= */
@@ -3852,7 +3852,7 @@ async function handleSticker(
         return reply(
             '🖼️ رد على *صورة* أو *فيديو* واكتب *.ملصق* وأحوله لك ملصق.\n' +
             '🎞️ الفيديو: أول 25 ثانية ملصق صوتي.\n' +
-            '✂️ *.ملصق قص* يقص لتملأ الملصق كامل.'
+            '✂️ الملصق يتقص ليملأ الشاشة كاملة.'
         );
     }
 
@@ -3866,7 +3866,7 @@ async function handleSticker(
 
     stickerLastUse.set(senderJid, Date.now());
 
-    const crop = words.slice(1).includes('قص');
+    const crop = true; // .ملصق و .ملصق قص صاروا نفس الشي: دايماً يقص ليملأ الملصق
 
     if (found.type === 'video') {
         return handleVideoSticker({
