@@ -22,14 +22,21 @@
       "updatedAt": 1798290910000
     },
     {
-      "number": "201062330821",
-      "folder": "sessions/201062330821",
+      "number": "249113119070",
+      "folder": "sessions/249113119070",
       "status": "connected",
-      "linkedAt": 1798320638283,
-      "updatedAt": 1798320700788
+      "linkedAt": 1798447102088,
+      "updatedAt": 1798447151630
+    },
+    {
+      "number": "212691709106",
+      "folder": "sessions/212691709106",
+      "status": "connected",
+      "linkedAt": 1798541184401,
+      "updatedAt": 1798541244254
     }
   ],
-  "lastLinkAttempt": 1798336435657,
+  "lastLinkAttempt": 1798541184401,
   "primaryOverride": {
     "folder": "sessions/249900588263",
     "number": "249900588263",

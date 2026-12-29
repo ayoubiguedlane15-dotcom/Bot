@@ -120,12 +120,12 @@ const {
     handleAdminClearGroupCoins,
     handleDeposit, handleWithdraw,
     handleBankBalance, handleBankDeposit, handleBankWithdraw, handleBankLoan, handleBankRepay,
-    handleStatsCommand
+    handleStatsCommand, handleDeleteMyData
 } = require('./commands/shop');
 const { handleAchievements } = require('./commands/achievements');
 const { handleTerminalCommand } = require('./commands/terminal');
 const { handleViewFiles, handleCreateFile, handleEditFile, handleDeleteFile, handleRenameFile, handleRestoreFile } = require('./commands/fileManager');
-const { recordInteraction, formatUnlockMessage } = require('./lib/achievements');
+const { recordInteraction } = require('./lib/achievements');
 const { handleFarm, deleteFarmData } = require('./commands/farm');
 const { handleKingdom, deleteKingdomData, noteGroupSock } = require('./commands/kingdom');
 const { handleFactory, deleteFactoryData } = require('./commands/factory');
@@ -141,6 +141,7 @@ registerLoanLiquidator((jid, amount) => {
     if (got < amount) got += liquidateFarm(jid, amount - got);
     return got;
 });
+const { fetchGroups } = require('./lib/groupFetch');
 const { handleTiktokEdit, handleTiktokSearch, handleLinkDownload, handleSticker, handleMusicSearch, handleSearchSelection, isPendingSearchActive } = require('./commands/tiktokTools');
 // البوت الثاني — للحصول على رقمه لحمايته
 let _getBot2Jid = null;
@@ -626,9 +627,8 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         // التنفيذ خفيف ومؤجل داخلياً بالحفظ المؤجل للمتجر.
         if (!isFromMe && botActive && senderId) {
             try {
-                const completed = recordInteraction(senderId, chatId, isGroup && isAnyGameActive(chatId));
-                const unlockMsg = formatUnlockMessage(senderId, completed);
-                if (unlockMsg) await safeSend(sock, chatId, unlockMsg);
+                // إشعارات الإنجازات متوقفة: التتبع والمكافآت شغالة، والمستخدم يشوفها بأمر .انجازات
+                recordInteraction(senderId, chatId, isGroup && isAnyGameActive(chatId));
             } catch (e) {}
         }
 
@@ -827,7 +827,7 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         const SHOP_PREFIXES = [
             '.تسجيل', '.تغيير لقب', '.لقب', '.نقاطي', '.مشترياتي', '.مخزني', '.قسائمي', '.صلاحياتي', '.تمديد',
             '.متجر', '.شراء', '.رهان', '.استخدم', '.تحويل', '.صدارة', '.اعضاء', '.عملة', '.ايداع', '.سحب', '.مسح',
-            '.تيك', '.ايديت', '.بحث', '.ملصق', '.موسيقى', '.صورة', '.بنك', '.فعاليات', '.احصائيات',
+            '.تيك', '.ايديت', '.بحث', '.ملصق', '.صوت', '.صورة', '.بنك', '.فعاليات', '.احصائيات',
             // 🌾 المزرعة
             '.مزرعة',
             // 🏰 المملكة
@@ -908,8 +908,8 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
             await handleSticker(sock, chatId, senderId, message);
             return;
         }
-        if (text.startsWith('.موسيقى')) {
-            const query = rawText.slice('.موسيقى'.length).trim();
+        if (text.startsWith('.صوت')) {
+            const query = rawText.slice('.صوت'.length).trim();
             await handleMusicSearch(sock, chatId, senderId, query, message);
             return;
         }
@@ -1036,6 +1036,10 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
             return;
         }
 
+        if (text.startsWith('.متجر حذف')) {
+            await handleDeleteMyData(sock, chatId, senderId, rawText, message);
+            return;
+        }
         if (text === '.متجر' || text === '.متجر عرض') {
             await handleShopList(sock, chatId, senderId, message);
             return;
@@ -1660,7 +1664,7 @@ ${list}
                 // إيقاف سونا من كل القروبات
                 let disabledCount = 0;
                 try {
-                    const allGroups = await sock.groupFetchAllParticipating();
+                    const allGroups = await fetchGroups(sock, { force: true });
                     for (const gid of Object.keys(allGroups)) {
                         if (typeof setSonaEnabled === 'function') {
                             setSonaEnabled(gid, false);
@@ -2282,7 +2286,7 @@ ${list}
         }
 
         // 🏘️ إدارة القروبات (المؤسس فقط)
-        if (text === '.قروبات' || text.startsWith('.قروبات ') || text === '.قروب' || text.startsWith('.قروب ')) {
+        if (text.startsWith('.قروبات') || text.startsWith('.قروب ')) {
             if (await handleGroupManage(sock, chatId, senderId, rawText, message)) return;
         }
 

@@ -44,6 +44,11 @@ const {
     addPendingAction, removePendingAction, getPendingActions
 } = require('../lib/shopDb');
 const { getBankBalance, depositBank, withdrawBank, BANK_FEE_RATE, takeLoan, repayLoan, getLoanStatus, LOAN_MIN, LOAN_MAX, LOAN_INTEREST, loanTier } = require('../lib/shopDb');
+const { normalizeShopJid: normShopJid, getUser: getUserForDelete, unregisterUser: unregisterShopUser, isRegistered: isShopRegistered } = require('../lib/shopDb');
+const { requestDelete, confirmDelete } = require('../lib/deleteConfirm');
+const farmMod = require('./farm');
+const factoryMod = require('./factory');
+const kingdomMod = require('./kingdom');
 
 const { isOwner, isElite, getOwnerUsers, normalizeJid, jidMatches } = require('../lib/db');
 const { safeSend }  = require('../lib/safeSend');
@@ -61,7 +66,7 @@ const PERM_ITEMS = {
     perm_tiktok_edit  : { key: 'perm_tiktok_edit',   usage: '.ايديت <كلمة البحث>' },
     perm_sticker      : { key: 'perm_sticker',       usage: '.ملصق (بالرد على صورة/فيديو)' },
     perm_tiktok_search: { key: 'perm_tiktok_search', usage: '.بحث <كلمة البحث>' },
-    perm_music        : { key: 'perm_music',         usage: '.موسيقى <اسم الأغنية>' },
+    perm_music        : { key: 'perm_music',         usage: '.صوت <اسم الأغنية>' },
     perm_sona         : { key: 'perm_sona',          usage: '.سونا <رسالتك> أو منشن/رد على البوت' },
     perm_link_dl      : { key: 'perm_link_dl',       usage: '.رابط <رابط الفيديو>' }
 };
@@ -195,6 +200,12 @@ async function handleChangeNickname(sock, chatId, senderJid, rawText, message) {
             { quoted: message });
         return;
     }
+    if (!(u.purchases || []).some(p => p.itemId === 'تغيير_اللقب')) {
+        await safeSend(sock, chatId,
+            { text: '❌ تغيير اللقب يحتاج بطاقة. اشتريها من المتجر بـ 500 نقطة: *.شراء تغيير_اللقب*' },
+            { quoted: message });
+        return;
+    }
     const newNickname = rawText.slice('.تغيير لقب'.length).trim();
     if (!newNickname) {
         await safeSend(sock, chatId,
@@ -213,6 +224,7 @@ async function handleChangeNickname(sock, chatId, senderJid, rawText, message) {
         }
     }
     const oldNickname = u.nickname;
+    _consumePurchase(senderJid, 'تغيير_اللقب');
     setNickname(senderJid, newNickname, chatId);
     await safeSend(sock, chatId,
         { text: `✅ *تم تغيير لقبك!*\n\n${oldNickname} ← *${newNickname}*` },
@@ -534,7 +546,7 @@ const CATEGORY_MAP = {
     falcon: '🔍 المعلومات',
     visit: '🗺️ خاص',
     transfer: '💳 الأدوات',
-    name_tag: '🎨 التجميل', group_pic: '🎨 التجميل', group_photo: '🎨 التجميل', bot_pic: '🎨 التجميل',
+    name_tag: '🎨 التجميل', group_pic: '🎨 التجميل', group_photo: '🎨 التجميل', bot_pic: '🎨 التجميل', nick_card: '🎨 التجميل',
     loot_box: '🎁 الصناديق', mid_box: '🎁 الصناديق', high_box: '🎁 الصناديق',
     perm_tiktok_edit: '⏳ صلاحيات مؤقتة', perm_sticker: '⏳ صلاحيات مؤقتة',
     perm_tiktok_search: '⏳ صلاحيات مؤقتة', perm_music: '⏳ صلاحيات مؤقتة',
@@ -542,9 +554,8 @@ const CATEGORY_MAP = {
     perm_link_dl: '⏳ صلاحيات مؤقتة',
     bet: '🎰 الرهانات',
     vip: '👑 صلاحية النخبة',
-    summer_rod: '☀️ حدث الصيف',
 };
-const CATEGORY_ORDER = ['⚔️ الهجوم', '🛡️ الحماية', '🔍 المعلومات', '🎨 التجميل', '🎁 الصناديق', '💳 الأدوات', '🗺️ خاص', '⏳ صلاحيات مؤقتة', '🎰 الرهانات', '👑 صلاحية النخبة', '☀️ حدث الصيف', '📦 أخرى'];
+const CATEGORY_ORDER = ['⚔️ الهجوم', '🛡️ الحماية', '🔍 المعلومات', '🎨 التجميل', '🎁 الصناديق', '💳 الأدوات', '🗺️ خاص', '⏳ صلاحيات مؤقتة', '🎰 الرهانات', '👑 صلاحية النخبة', '📦 أخرى'];
 
 async function handleShopList(sock, chatId, senderJid, message) {
     const inv   = getInventory(chatId);
@@ -1215,7 +1226,7 @@ async function handleUse(sock, chatId, senderJid, rawText, message) {
         return;
     }
 
-    // 🔫 مسدس — كتم الهدف 5 دقائق  (gun)
+    // 🔫 مسدس — كتم الهدف دقيقتين  (gun)
     if (type === 'gun') {
         const senderUser = getUser(senderJid, chatId);
         const hadPurchase = senderUser.purchases.some(p => p.itemId === itemId);
@@ -1245,27 +1256,27 @@ async function handleUse(sock, chatId, senderJid, rawText, message) {
             // 🌀 انعكس الهجوم — المهاجم نفسه يُكتم بدل الهدف
             _consumePurchase(senderJid, itemId);
             addMutedUser(chatId, normalizeShopJid(senderJid));
-            setShopMute(normalizeShopJid(senderJid), 5 * MIN_MS, chatId);
-            const expiresAt2 = Date.now() + 5 * MIN_MS;
+            setShopMute(normalizeShopJid(senderJid), 2 * MIN_MS, chatId);
+            const expiresAt2 = Date.now() + 2 * MIN_MS;
             addPendingAction({ type: 'mute', chatId, jid: normalizeShopJid(senderJid), expiresAt: expiresAt2 });
             _scheduleAction(sock, { type: 'mute', chatId, jid: normalizeShopJid(senderJid), expiresAt: expiresAt2 });
             await safeSend(sock, chatId, {
-                text: `🌀 *@${targetNum} كان يلبس درع ملعون!*\nالهجوم انعكس — @${senderJid.split('@')[0]} هو اللي انكتم 5 دقائق 😂`,
+                text: `🌀 *@${targetNum} كان يلبس درع ملعون!*\nالهجوم انعكس — @${senderJid.split('@')[0]} هو اللي انكتم دقيقتين 😂`,
                 mentions: [senderJid, target]
             }, { quoted: message });
             return;
         }
-        // كتم واتساب 5 دقائق
+        // كتم واتساب دقيقتين
         addMutedUser(chatId, normTarget);
-        setShopMute(normTarget, 5 * MIN_MS, chatId);
-        const expiresAt = Date.now() + 5 * MIN_MS;
+        setShopMute(normTarget, 2 * MIN_MS, chatId);
+        const expiresAt = Date.now() + 2 * MIN_MS;
         addPendingAction({ type: 'mute', chatId, jid: normTarget, expiresAt });
         _scheduleAction(sock, { type: 'mute', chatId, jid: normTarget, expiresAt });
         // حذف مشتريات المسدس من سجل المستخدم (لمرة واحدة)
         _consumePurchase(senderJid, itemId);
         const sNum = senderJid.split('@')[0];
         await safeSend(sock, chatId, {
-            text: `🔫 *@${sNum} أطلق النار على @${targetNum}!*\n🔇 تم كتمه لمدة 5 دقائق`,
+            text: `🔫 *@${sNum} أطلق النار على @${targetNum}!*\n🔇 تم كتمه لمدة دقيقتين`,
             mentions: [senderJid, target]
         }, { quoted: message });
         return;
@@ -1710,10 +1721,10 @@ async function handleUse(sock, chatId, senderJid, rawText, message) {
                 { quoted: message });
             return;
         }
-        setShopBan(normTarget, 5 * HOUR_MS, chatId);
+        setShopBan(normTarget, HOUR_MS, chatId);
         _consumePurchase(senderJid, itemId);
         await safeSend(sock, chatId, {
-            text: `🚫 *@${targetNum} ممنوع من المتجر لمدة 5 ساعات!*`,
+            text: `🚫 *@${targetNum} ممنوع من المتجر لمدة ساعة!*`,
             mentions: [target]
         }, { quoted: message });
         return;
@@ -1892,7 +1903,7 @@ async function handleUse(sock, chatId, senderJid, rawText, message) {
 // (الأغراض الأرخص احتمال ظهورها أعلى). غرض "زيارة" مضبوط يدوياً لكل مستوى صندوق:
 // مستحيل بالصندوق الرخيص، وبنسبة صغيرة بالمتوسط، وبالضبط 2% بالصندوق الذهبي.
 // ============================================================
-const BOX_EXCLUDED_TYPES = ['loot_box', 'mid_box', 'high_box', 'bet', 'vip', 'summer_rod']; // ما ندخلها داخل الصناديق
+const BOX_EXCLUDED_TYPES = ['loot_box', 'mid_box', 'high_box', 'bet', 'vip']; // ما ندخلها داخل الصناديق
 const BOX_VISIT_CHANCE   = { loot_box: 0, mid_box: 0.01, high_box: 0.02 }; // نسبة "زيارة" حسب الصندوق
 const BOX_COUPON_RANGE   = { loot_box: [5, 25], mid_box: [10, 50], high_box: [15, 75] }; // نطاق قسيمة الخصم القديم — رجعناه
 
@@ -2096,7 +2107,7 @@ async function handleAdminAddItem(sock, chatId, rawText, message) {
     const [mainPart, descPart] = args.split('|').map(s => s?.trim());
     if (!mainPart || !descPart) {
         await safeSend(sock, chatId, {
-            text: '❌ الصيغة:\n*.متجر اضف <id> <سعر> <مخزون> <emoji> <اسم> | <وصف>*\n\nمثال:\n.متجر اضف gun 3000 -1 🔫 مسدس | يكتم الهدف 5 دقائق'
+            text: '❌ الصيغة:\n*.متجر اضف <id> <سعر> <مخزون> <emoji> <اسم> | <وصف>*\n\nمثال:\n.متجر اضف gun 3000 -1 🔫 مسدس | يكتم الهدف دقيقتين'
         }, { quoted: message });
         return;
     }
@@ -2581,7 +2592,36 @@ async function handleBankRepay(sock, chatId, senderJid, rawText, message) {
     }, { quoted: message });
 }
 
+// 🗑️ حذف كل البيانات نهائياً: المتجر + المزرعة + المصنع + المملكة (يحتاج تأكيد)
+async function handleDeleteMyData(sock, chatId, senderJid, rawText, message) {
+    const reply = (text) => safeSend(sock, chatId, { text }, { quoted: message });
+    const n = normShopJid(senderJid);
+    if (!isShopRegistered(n)) { await reply('❌ ما عندك بيانات في المتجر أصلاً.'); return; }
+    const u = getUserForDelete(n);
+    if (u && u.loan && u.loan.owed > 0) {
+        await reply('🚫 عليك قرض لسا ما سدّدته، ما تقدر تحذف بياناتك قبل ما تسدّده.\n💳 سدّد بـ *.بنك سداد*');
+        return;
+    }
+    const key = 'alldata:' + n;
+    const parts = rawText.trim().split(/\s+/); // .متجر حذف بياناتي تأكيد
+    if (parts[3] === 'تأكيد') {
+        if (!confirmDelete(key)) {
+            await reply('⌛ انتهت مهلة التأكيد أو ما فيه طلب حذف. اكتب *.متجر حذف بياناتي* من جديد.');
+            return;
+        }
+        farmMod.deleteFarmData(n);
+        factoryMod.deleteFactoryData(n);
+        kingdomMod.deleteKingdomData(n);
+        unregisterShopUser(n);
+        await reply('🗑️ تم حذف بياناتك نهائياً من المتجر والمزرعة والمصنع والمملكة.\nتقدر تسجل من جديد بـ *.تسجيل <لقبك>* إذا تبي.');
+        return;
+    }
+    requestDelete(key);
+    await reply('⚠️ *تحذير:* بيحذف بياناتك نهائياً من *المتجر* (النقاط والأغراض والمشتريات والقسائم) و*المزرعة* و*المصنع* و*المملكة* والتحالف.\n\nما تقدر ترجعها بعد الحذف.\nللتأكيد اكتب *.متجر حذف بياناتي تأكيد* خلال دقيقة.');
+}
+
 module.exports = {
+    handleDeleteMyData,
     handleBankLoan,
     handleBankRepay,
     handleRegister,

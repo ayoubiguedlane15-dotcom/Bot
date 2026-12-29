@@ -13,6 +13,7 @@ const { atomicWriteFileSync, atomicWriteFile } = require('../lib/atomicWrite');
 const { isRegistered, getUser, getUserCoins, addCoins, removeCoins, normalizeShopJid } = require('../lib/shopDb');
 const { safeSend } = require('../lib/safeSend');
 const engagement = require('../lib/engagement');
+const { requestDelete, confirmDelete } = require('../lib/deleteConfirm');
 
 const DATA_PATH = path.join(__dirname, '../data/factoryData.json');
 
@@ -250,6 +251,8 @@ function newDay(f, now) {
         f.orders.push({ id: i + 1, item, qty, reward: Math.round(qty * PRODUCTS[item].value * (bulk ? 1.8 : 1.5)), bulk, done: false, expiresAt: now + ORDER_TTL_MS });
     }
 }
+// هل عند الشخص حساب مصنع فعلي (مفتوح مسبقاً)؟ ما ينشئ شي
+function hasFactory(rawJid) { return !!load().factories[normalizeShopJid(rawJid)]; }
 function getFactory(rawJid, now = Date.now()) {
     const d = load();
     const n = normalizeShopJid(rawJid);
@@ -413,6 +416,22 @@ async function handleFactory(sock, chatId, senderJid, rawText, message) {
     const args = rawText.trim().split(/\s+/);
     const sub = norm(args[1] || '');
     const rest = args.slice(2);
+    if (sub === norm('فتح')) {
+        if (hasFactory(n)) { await reply('🏭 عندك حساب مصنع من قبل ✅'); return; }
+        getFactory(n, now);
+        await reply('🏭 تم فتح حساب مصنعك ✅\n📘 *.مصنع تعليمات* — شرح كامل'); return;
+    }
+    if (!hasFactory(n) && sub !== norm('تعليمات')) { await reply('🏭 ما عندك حساب مصنع بعد.\nافتحه بـ *.مصنع فتح*'); return; }
+    if (sub === norm('حذف')) {
+        const key = 'factory:' + n;
+        if (norm(args[2] || '') === norm('تأكيد')) {
+            const ok = confirmDelete(key);
+            if (ok) deleteFactoryData(n);
+            await reply(ok ? '🗑️ تم حذف حساب المصنع نهائياً.' : '⌛ انتهت مهلة التأكيد أو ما فيه طلب حذف. اكتب *.مصنع حذف* من جديد.'); return;
+        }
+        requestDelete(key);
+        await reply('⚠️ *تحذير:* بيحذف حساب *المصنع* نهائياً (كل البيانات والأغراض وعروض المقايضة).\n\nللتأكيد اكتب *.مصنع حذف تأكيد* خلال دقيقة.'); return;
+    }
     const f = getFactory(n, now);
     // مستحقات قديمة من النظام المحذوف: تتحول لمحفظتك مرة وحدة
     const legacy = Math.floor(f.pending || 0);
@@ -728,6 +747,7 @@ async function handleFactory(sock, chatId, senderJid, rawText, message) {
         const giveQty = parseInt(m[2], 10), wantQty = parseInt(m[4], 10);
         if (tn === n) { await reply('❌ ما تقدر تقايض نفسك'); done(); return; }
         if (!isRegistered(tn)) { await reply('❌ الشخص غير مسجل في المتجر'); done(); return; }
+        if (!hasFactory(tn)) { await reply('❌ الشخص ما عنده حساب مصنع بعد'); done(); return; }
         const mine = bucketOf(f, giveK)[giveK] || 0;
         if (mine < giveQty) { await reply(`❌ ما عندك ${giveQty} ${giveK}`); done(); return; }
         for (const [id, o] of Object.entries(d.offers)) if (o.expiresAt <= now) delete d.offers[id];
@@ -741,4 +761,4 @@ async function handleFactory(sock, chatId, senderJid, rawText, message) {
     }
 }
 
-module.exports = { handleFactory, deleteFactoryData, flushPendingSave, liquidateFactory };
+module.exports = { handleFactory, deleteFactoryData, flushPendingSave, liquidateFactory, getFactory, hasFactory };

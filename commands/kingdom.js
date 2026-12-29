@@ -25,6 +25,7 @@ const {
 } = require('../lib/shopDb');
 const { jidMatches, isOwner } = require('../lib/db');
 const { safeSend } = require('../lib/safeSend');
+const { requestDelete, confirmDelete } = require('../lib/deleteConfirm');
 
 const DATA_PATH = path.join(__dirname, '../data/kingdomData.json');
 let _data = null;
@@ -291,6 +292,8 @@ function tick(k) {
     k.training = rest;
 }
 
+// هل عند الشخص حساب مملكة فعلي (مفتوح مسبقاً)؟ ما ينشئ شي
+function hasKingdom(j) { return !!load().kingdoms[jid(j)]; }
 function getKingdom(j) {
     const d = load();
     const n = jid(j);
@@ -812,23 +815,6 @@ async function spawnBoss(chatId, sock, forcedKey) {
         lastRegen: now, damage: {}, hits: [], cooldowns: {}, warned: false,
     };
     save();
-    await bossSend(chatId, sock,
-`⚠️ *ظهر زعيم!* ${def.emoji}
-*${def.name}*
-❤️ الدم: *${fmtNum(maxHp)}*
-⏳ يختفي بعد *${BOSS_DURATION / MIN} دقيقة*
-
-🧬 *الخصائص:*
-${def.trait}
-
-🤝 ما أحد يقدر عليه وحده! تحالفوا واضربوه بنفس الوقت:
-• 3 لاعبين خلال ${BOSS_ALLIANCE_WINDOW / MIN} دقايق = *+15%* ضرر
-• 5 لاعبين أو أكثر = *+30%* ضرر
-
-🎁 *المكافأة عند قتله:* 💰 ${fmtNum(BOSS_KILL_REWARD)} نقطة تنقسم على كل المساهمين + موارد
-
-⚔️ *.مملكة زعيم هجوم*
-📊 *.مملكة زعيم*`);
     return g.boss;
 }
 
@@ -881,24 +867,7 @@ async function endBoss(chatId, sock, killed, lastHitJid) {
     g.boss = null;
     g.nextSpawnAt = Date.now() + rand(BOSS_SPAWN_MIN, BOSS_SPAWN_MAX);
     save();
-    if (killed) {
-        await bossSend(chatId, sock,
-`🏆 *سقط ${def.emoji} ${def.name}!*
-🗡️ الضربة القاضية: *${lastHitJid ? nick(lastHitJid) : '—'}*
-━━━━━━━━━━━━
-${bossTop(rows)}
-━━━━━━━━━━━━
-🎁 وُزّعت *${fmtNum(BOSS_KILL_REWARD)}* نقطة + ${Object.entries(def.loot).map(([r, v]) => `${RES[r].emoji}×${Math.round(v * boss.n * (def.lootMult || 1))}`).join(' ')} على كل المساهمين حسب ضررهم
-🏆 +20 كأس لكل من ساهم بـ 5% أو أكثر
-🤝 التحالف انتصر!`);
-    } else {
-        const left = Math.round((boss.hp / boss.maxHp) * 100);
-        await bossSend(chatId, sock,
-`💨 *هرب ${def.emoji} ${def.name}!*
-كان باقي من دمه *${left}%* — ما قدرتوا عليه.
-${rows.length ? `━━━━━━━━━━━━\n🩹 مواساة للمشاركين:\n${bossTop(rows)}` : ''}
-⏳ انتظروا زعيم جديد وتحالفوا أسرع!`);
-    }
+    // إعلان سقوط/هروب الزعيم للقروب متوقف (المكافآت تنحسب كالعادة)
 }
 
 // يرجع الزعيم الحالي بعد معالجة انتهاء الوقت والتجدد
@@ -1048,8 +1017,6 @@ async function schedulerTick() {
                     g.boss.warned = true; save();
                     const def = BOSSES[g.boss.key];
                     applyRegen(g.boss, def);
-                    await bossSend(chatId, sock,
-                        `⏰ باقي *15 دقيقة* وهرب ${def.emoji} *${def.name}*!\n❤️ ${hpBar(g.boss.hp, g.boss.maxHp)} ${Math.max(1, Math.ceil((g.boss.hp / g.boss.maxHp) * 100))}%\n⚔️ *.مملكة زعيم هجوم*`);
                 }
                 continue;
             }
@@ -2130,6 +2097,22 @@ async function handleKingdom(sock, chatId, senderJid, rawText, message) {
     const sub = (args[1] || '').trim();
     const reply = (text, extra = {}) => safeSend(sock, chatId, { text, ...extra }, { quoted: message });
     if (normalizeAr(sub) === normalizeAr('تعليمات')) { await reply(KINGDOM_GUIDE); return; }
+    if (normalizeAr(sub) === normalizeAr('فتح')) {
+        if (hasKingdom(senderJid)) { await reply('🏰 عندك مملكة من قبل ✅'); return; }
+        getKingdom(senderJid);
+        await reply('🏰 تم فتح مملكتك ✅\n📘 *.مملكة تعليمات* — شرح كامل'); return;
+    }
+    if (!hasKingdom(senderJid)) { await reply('🏰 ما عندك مملكة بعد.\nافتحها بـ *.مملكة فتح*'); return; }
+    if (normalizeAr(sub) === normalizeAr('حذف')) {
+        const key = 'kingdom:' + jid(senderJid);
+        if (normalizeAr(args[2]) === normalizeAr('تأكيد')) {
+            const ok = confirmDelete(key);
+            if (ok) deleteKingdomData(senderJid);
+            await reply(ok ? '🗑️ تم حذف المملكة نهائياً.' : '⌛ انتهت مهلة التأكيد أو ما فيه طلب حذف. اكتب *.مملكة حذف* من جديد.'); return;
+        }
+        requestDelete(key);
+        await reply('⚠️ *تحذير:* بيحذف *مملكتك* نهائياً (كل البيانات والجيش والأبطال وتحالفك).\n\nللتأكيد اكتب *.مملكة حذف تأكيد* خلال دقيقة.'); return;
+    }
     const k = getKingdom(senderJid);
 
     // 🛡️ قواعد الهجوم: الهدف لازم يكون بنفس القروب، والحلفاء ما يهاجمون بعض
@@ -2139,6 +2122,7 @@ async function handleKingdom(sock, chatId, senderJid, rawText, message) {
             const t = targetFromMessage(message);
             if (t) {
                 const tn = jid(t);
+                if (!hasKingdom(tn)) { await reply('🏰 هذا الشخص ما عنده مملكة بعد.'); return; }
                 if (!(await isInChat(sock, chatId, tn))) {
                     await reply('🚫 ما تقدر تهاجم شخص مو موجود بهالقروب.');
                     return;
@@ -2667,4 +2651,4 @@ function liquidateKingdom(rawJid, amount) {
     return got;
 }
 
-module.exports = { liquidateKingdom, handleKingdom, deleteKingdomData, flushPendingSave, noteGroupSock, _schedulerTick: schedulerTick };
+module.exports = { liquidateKingdom, handleKingdom, deleteKingdomData, flushPendingSave, noteGroupSock, _schedulerTick: schedulerTick, getKingdom, hasKingdom };

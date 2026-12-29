@@ -10,6 +10,7 @@ const {
     isRegistered, getUser, getUserCoins, addCoins, removeCoins, normalizeShopJid
 } = require('../lib/shopDb');
 const { safeSend } = require('../lib/safeSend');
+const { requestDelete, confirmDelete } = require('../lib/deleteConfirm');
 
 const DATA_PATH = path.join(__dirname, '../data/farmData.json');
 let _data = null;
@@ -228,6 +229,7 @@ function deleteFarmData(rawJid) {
     const n = jid(rawJid);
     if (!d.farms[n]) return false;
     delete d.farms[n];
+    for (const [id, o] of Object.entries(d.offers || {})) if (o.from === n || o.to === n) delete d.offers[id];
     save();
     return true;
 }
@@ -330,6 +332,8 @@ function migrateFarmLabels(f){
     }
     return changed;
 }
+// هل عند الشخص حساب مزرعة فعلي (مفتوح مسبقاً)؟ ما ينشئ شي
+function hasFarm(j){ return !!load().farms[jid(j)]; }
 function getFarm(j) {
     const d=load(); const n=jid(j);
     if (!d.farms[n]) {
@@ -512,6 +516,22 @@ async function handleFarm(sock, chatId, senderJid, rawText, message){
     const subMap={'زرع':'ازرع','ازرع':'ازرع','جمع':'جمع','حصاد':'حصاد','حصد':'حصاد'};
     const sub=subMap[subRaw.toLowerCase()] || subRaw.toLowerCase();
     if(sub==='تعليمات'){ await safeSend(sock,chatId,{text:FARM_GUIDE},{quoted:message}); return; }
+    if(sub==='فتح'){
+        if(hasFarm(senderJid)){ await safeSend(sock,chatId,{text:'🌾 عندك حساب مزرعة من قبل ✅'},{quoted:message}); return; }
+        getFarm(senderJid);
+        await safeSend(sock,chatId,{text:'🌾 تم فتح حساب مزرعتك ✅\n📘 *.مزرعة تعليمات* — شرح كامل'},{quoted:message}); return;
+    }
+    if(!hasFarm(senderJid)){ await safeSend(sock,chatId,{text:'🌾 ما عندك حساب مزرعة بعد.\nافتحه بـ *.مزرعة فتح*'},{quoted:message}); return; }
+    if(sub==='حذف'){
+        const key='farm:'+jid(senderJid);
+        if(args[2]==='تأكيد'){
+            const ok=confirmDelete(key);
+            if(ok) deleteFarmData(senderJid);
+            await safeSend(sock,chatId,{text: ok ? '🗑️ تم حذف حساب المزرعة نهائياً.' : '⌛ انتهت مهلة التأكيد أو ما فيه طلب حذف. اكتب *.مزرعة حذف* من جديد.'},{quoted:message}); return;
+        }
+        requestDelete(key);
+        await safeSend(sock,chatId,{text:'⚠️ *تحذير:* بيحذف حساب *المزرعة* نهائياً (كل البيانات والأغراض وعروض المقايضة).\n\nللتأكيد اكتب *.مزرعة حذف تأكيد* خلال دقيقة.'},{quoted:message}); return;
+    }
     const f=getFarm(senderJid);
     const u=getUser(senderJid);
 
@@ -834,7 +854,7 @@ async function handleFarm(sock, chatId, senderJid, rawText, message){
     if(sub==='قايض'){
         const target=targetFromMessage(message);
         if(!target){await safeSend(sock,chatId,{text:'❌ منشن الشخص الذي تريد مقايضته.'},{quoted:message});return;}
-        const nTarget=jid(target);if(!isRegistered(nTarget)){await safeSend(sock,chatId,{text:'❌ الشخص غير مسجل في المتجر.'},{quoted:message});return;}if(nTarget===jid(senderJid)){await safeSend(sock,chatId,{text:'❌ ما تقدر تقايض نفسك.'},{quoted:message});return;}
+        const nTarget=jid(target);if(!isRegistered(nTarget)){await safeSend(sock,chatId,{text:'❌ الشخص غير مسجل في المتجر.'},{quoted:message});return;}if(!hasFarm(nTarget)){await safeSend(sock,chatId,{text:'❌ الشخص ما عنده حساب مزرعة بعد.'},{quoted:message});return;}if(nTarget===jid(senderJid)){await safeSend(sock,chatId,{text:'❌ ما تقدر تقايض نفسك.'},{quoted:message});return;}
         // الصيغة: .مزرعة قايض @شخص <غرضك> [كمية] مقابل <غرضه> [كمية]
         // الكمية اختيارية (افتراضي 1)، والأغراض ممكن تكون كلمتين (جوز الهند)
         const usage='❌ الصيغة:\n*.مزرعة قايض @شخص <غرضك> <كمية> مقابل <غرضه> <كمية>*\nمثال: *.مزرعة قايض @شخص قمح 5 مقابل جزر 3*\n(الكمية اختيارية، افتراضي 1)';
@@ -892,4 +912,4 @@ function liquidateFarm(rawJid, amount) {
     return got;
 }
 
-module.exports = { liquidateFarm, handleFarm, deleteFarmData, flushPendingSave };
+module.exports = { liquidateFarm, handleFarm, deleteFarmData, flushPendingSave, getFarm, hasFarm };

@@ -1,3 +1,4 @@
+const { fetchGroups } = require('../lib/groupFetch');
 /**
  * 🏘️ إدارة القروبات للمؤسس فقط (تشوف قروبات كل الأرقام المربوطة):
  *   .قروبات                       ← كل القروبات (من كل الأرقام) مرقمة
@@ -14,42 +15,16 @@ const db = require('../lib/db');
 const { safeSend } = require('../lib/safeSend');
 
 const SNAP_TTL_MS = 30 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 15 * 1000;
-const FETCH_GAP_MS = 250;
-const MAX_MSG_CHARS = 3500;
 const snaps = new Map(); // ownerJid -> { groups: [{id,name,socks:[]}], members: {gid:[jid]}, at }
-const lastKnownByNumber = new Map(); // phoneDigits -> { groups: [{ id, name }], at }
 
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 function digitsOf(j) { return String(j || '').split('@')[0].split(':')[0].replace(/\D/g, ''); }
-function sockNumber(s) { return digitsOf(s?.user?.id || ''); }
 function fresh(owner) {
     const s = snaps.get(owner);
     return s && Date.now() - s.at <= SNAP_TTL_MS ? s : null;
 }
-function isRateLimitError(e) {
-    const msg = String(e?.message || e || '').toLowerCase();
-    return msg.includes('rate-overlimit')
-        || msg.includes('429')
-        || e?.data === 429
-        || e?.output?.statusCode === 429;
-}
-function shortError(e) {
-    if (isRateLimitError(e)) return 'rate-overlimit';
-    const msg = String(e?.message || e || 'خطأ غير معروف');
-    return msg.length > 60 ? msg.slice(0, 60) + '…' : msg;
-}
-function formatAge(at) {
-    const mins = Math.max(0, Math.round((Date.now() - at) / 60000));
-    if (mins < 1) return 'الآن';
-    if (mins < 60) return `قبل ${mins} د`;
-    return `قبل ${Math.round(mins / 60)} س`;
-}
 function allSocks(fallbackSock) {
     const out = [];
-    const add = (x) => {
-        if (x && typeof x.groupFetchAllParticipating === 'function' && !out.includes(x)) out.push(x);
-    };
+    const add = (x) => { if (x && !out.includes(x)) out.push(x); };
     try {
         const b = require('../bot');
         if (typeof b.getAllSocks === 'function') (b.getAllSocks() || []).forEach(add);
@@ -64,176 +39,21 @@ function allSocks(fallbackSock) {
 
 function isAdminP(p) { return p.admin === 'admin' || p.admin === 'superadmin'; }
 
-async function withTimeout(promise, ms, label) {
-    let timer;
-    try {
-        return await Promise.race([
-            promise,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(`timeout بعد ${Math.round(ms / 1000)}ث (${label})`)), ms);
-            }),
-        ]);
-    } finally {
-        clearTimeout(timer);
-    }
-}
-
-async function fetchParticipatingSafe(s, label) {
-    for (let attempt = 1; attempt <= 2; attempt++) {
-        try {
-            const all = await withTimeout(s.groupFetchAllParticipating(), FETCH_TIMEOUT_MS, label);
-            if (!all || typeof all !== 'object') return {};
-            return all;
-        } catch (e) {
-            // لا نعيد المحاولة فوراً على rate-overlimit حتى لا نزيد الحظر المؤقت
-            if (isRateLimitError(e) || attempt === 2) throw e;
-            await sleep(1200);
-        }
-    }
-    return {};
-}
-
-function getFallbackGroups(s, num) {
-    let best = null;
-    if (num && lastKnownByNumber.has(num)) {
-        const lk = lastKnownByNumber.get(num);
-        if (lk?.groups?.length) best = lk;
-    }
-    try {
-        const bd = require('./botDetector');
-        if (typeof bd.getCachedGroupsForSock === 'function') {
-            const c = bd.getCachedGroupsForSock(s);
-            if (c?.groups && Object.keys(c.groups).length) {
-                const groups = Object.values(c.groups).map(g => ({
-                    id: g.id,
-                    name: g.subject || g.id.split('@')[0],
-                }));
-                if (!best || (c.at || 0) >= (best.at || 0)) {
-                    best = { groups, at: c.at || Date.now() };
-                }
-            }
-        }
-    } catch (e) { /* تجاهل */ }
-    return best;
-}
-
-function addGroupEntry(byId, g, s, num, isLive) {
-    const id = g.id;
-    if (!id) return;
-    const name = g.subject || g.name || id.split('@')[0];
-    if (!byId.has(id)) {
-        byId.set(id, { id, name, socks: [], liveSocks: [], numKeys: new Set() });
-    }
-    const rec = byId.get(id);
-    if ((!rec.name || rec.name === id.split('@')[0]) && name && name !== id.split('@')[0]) {
-        rec.name = name;
-    }
-    const numKey = num || s;
-    rec.numKeys.add(numKey);
-    if (isLive) {
-        if (!rec.liveSocks.includes(s)) rec.liveSocks.push(s);
-    } else if (!rec.socks.includes(s)) {
-        rec.socks.push(s);
-    }
-}
-
-// قروبات كل الأرقام (بدون تكرار)، مع إعادة محاولة وكاش احتياطي وتنبيه عند فشل أي رقم
+// قروبات كل الأرقام (بدون تكرار)، ومع كل قروب قائمة الأرقام اللي فيه
 async function listGroups(sock, owner) {
     const byId = new Map();
-    const warnings = [];
-    const fetchedLiveNumbers = new Set();
-    const socks = allSocks(sock);
-    let okCount = 0;
-
-    for (let i = 0; i < socks.length; i++) {
-        const s = socks[i];
-        const num = sockNumber(s);
-        const label = num || `جلسة#${i + 1}`;
-
-        // إذا نفس الرقم نجح جلبه للتو من سوكت آخر، ما نكرر الطلب
-        if (num && fetchedLiveNumbers.has(num)) continue;
-
-        if (i > 0) await sleep(FETCH_GAP_MS);
-
-        try {
-            const all = await fetchParticipatingSafe(s, label);
-            const entries = Object.values(all || {}).filter(g => g && g.id);
-            if (num) {
-                fetchedLiveNumbers.add(num);
-                lastKnownByNumber.set(num, {
-                    groups: entries.map(g => ({ id: g.id, name: g.subject || g.id.split('@')[0] })),
-                    at: Date.now(),
-                });
-            }
-            for (const g of entries) addGroupEntry(byId, g, s, num, true);
-            okCount++;
-        } catch (e) {
-            const reason = shortError(e);
-            console.error(`[GROUPS] تعذر جلب قروبات ${label}: ${e?.message || e}`);
-            const fb = getFallbackGroups(s, num);
-            if (fb) {
-                for (const g of fb.groups) addGroupEntry(byId, g, s, num, false);
-                warnings.push({ kind: 'cached', label, reason, age: formatAge(fb.at), count: fb.groups.length });
-            } else {
-                warnings.push({ kind: 'failed', label, reason });
-            }
+    for (const s of allSocks(sock)) {
+        let all = {};
+        all = await fetchGroups(s, { force: true });
+        for (const g of Object.values(all || {})) {
+            if (!byId.has(g.id)) byId.set(g.id, { id: g.id, name: g.subject || g.id.split('@')[0], socks: [] });
+            byId.get(g.id).socks.push(s);
         }
     }
-
-    const groups = [...byId.values()]
-        .map(g => ({
-            id: g.id,
-            name: g.name,
-            // الأرقام اللي ردت مباشرةً أولاً، ثم الأرقام الاحتياطية (من الكاش)
-            socks: [...g.liveSocks, ...g.socks.filter(x => !g.liveSocks.includes(x))],
-            numCount: g.numKeys.size,
-        }))
-        .sort((a, b) => a.name.localeCompare(b.name, 'ar') || a.id.localeCompare(b.id));
-
-    // لا نمسح آخر قائمة سليمة إذا كل الأرقام فشلت مؤقتاً وما فيه كاش
-    if (groups.length > 0 || warnings.every(w => w.kind !== 'failed')) {
-        const s = fresh(owner) || { members: {} };
-        s.groups = groups; s.at = Date.now(); snaps.set(owner, s);
-    }
-
-    return { groups, warnings, totalSocks: socks.length, okCount };
-}
-
-async function sendChunked(reply, header, lines, footer) {
-    const chunks = [];
-    let current = header;
-    for (const line of lines) {
-        const next = current ? `${current}\n${line}` : line;
-        if (next.length > MAX_MSG_CHARS && current) {
-            chunks.push(current);
-            current = line;
-        } else {
-            current = next;
-        }
-    }
-    if (footer) {
-        if ((current + '\n\n' + footer).length > MAX_MSG_CHARS && current) {
-            chunks.push(current);
-            current = footer;
-        } else {
-            current = current ? `${current}\n\n${footer}` : footer;
-        }
-    }
-    if (current) chunks.push(current);
-    for (const part of chunks) await reply(part);
-}
-
-async function fetchGroupMetaAny(group) {
-    let lastErr = null;
-    for (const s of group.socks) {
-        try {
-            const meta = await withTimeout(s.groupMetadata(group.id), FETCH_TIMEOUT_MS, sockNumber(s) || 'group');
-            if (meta) return { meta, sock: s };
-        } catch (e) {
-            lastErr = e;
-        }
-    }
-    throw lastErr || new Error('تعذر جلب بيانات القروب');
+    const groups = [...byId.values()];
+    const s = fresh(owner) || { members: {} };
+    s.groups = groups; s.at = Date.now(); snaps.set(owner, s);
+    return groups;
 }
 
 async function handleGroupManage(sock, chatId, senderJid, rawText, message) {
@@ -245,26 +65,9 @@ async function handleGroupManage(sock, chatId, senderJid, rawText, message) {
 
     // ── قائمة كل القروبات ──
     if (toks.length === 1) {
-        const { groups, warnings, totalSocks, okCount } = await listGroups(sock, senderJid);
-        if (!groups.length) {
-            if (warnings.length) {
-                const detail = warnings.map(w => `• ${w.label}: ${w.reason}`).join('\n');
-                await reply(`⚠️ تعذر جلب القروبات من الأرقام المتصلة (حاول بعد دقيقة):\n${detail}`);
-            } else {
-                await reply('📭 ما فيه أي قروب لأي رقم مربوط.');
-            }
-            return true;
-        }
-        const header = `🏘️ *القروبات (${groups.length})* — أرقام: ${okCount}/${totalSocks}\n`;
-        const lines = groups.map((g, i) => `${i + 1}. ${g.name} (${g.numCount || g.socks.length} رقم)`);
-        const footerParts = ['💡 اختر قروب: *.قروبات 3*'];
-        if (warnings.length) {
-            const wLines = warnings.map(w => w.kind === 'cached'
-                ? `• ${w.label}: من الكاش (${w.age}، السبب: ${w.reason})`
-                : `• ${w.label}: فشل الجلب (${w.reason})`);
-            footerParts.push(`⚠️ *تنبيه — أرقام لم تُحدّث مباشرة:*\n${wLines.join('\n')}`);
-        }
-        await sendChunked(reply, header, lines, footerParts.join('\n\n'));
+        const groups = await listGroups(sock, senderJid);
+        if (!groups.length) { await reply('📭 ما فيه أي قروب لأي رقم مربوط.'); return true; }
+        await reply(`🏘️ *القروبات (${groups.length})*\n\n${groups.map((g, i) => `${i + 1}. ${g.name} (${g.socks.length} رقم)`).join('\n')}\n\n💡 اختر قروب: *.قروبات 3*`);
         return true;
     }
 
@@ -280,13 +83,7 @@ async function handleGroupManage(sock, chatId, senderJid, rawText, message) {
 
     // ── أعضاء القروب ──
     if (toks.length === 2) {
-        let meta;
-        try {
-            ({ meta } = await fetchGroupMetaAny(group));
-        } catch (e) {
-            await reply(`❌ تعذر جلب أعضاء *${group.name}*: ${shortError(e)}`);
-            return true;
-        }
+        const meta = await gsock.groupMetadata(gid);
         const parts = meta?.participants || [];
         const admins = parts.filter(isAdminP);
         const members = parts.filter(p => !isAdminP(p));
@@ -355,7 +152,7 @@ async function handleGroupManage(sock, chatId, senderJid, rawText, message) {
     const target = list[parseInt(toks[3], 10) - 1];
     if (!target) { await reply('❌ الرقم غير موجود في القائمة.'); return true; }
     if (db.isOwner(target)) { await reply('🚫 ما تقدر تنفذ على المؤسس.'); return true; }
-    if (group.socks.some(x => [x.user?.id, x.user?.lid].filter(Boolean).some(v => digitsOf(v) === digitsOf(target)))) { await reply('🚫 ما أقدر أنفذ على رقم من أرقام البوت.'); return true; }
+    if (group.socks.some(x => digitsOf(x.user?.id) === digitsOf(target))) { await reply('🚫 ما أقدر أنفذ على رقم من أرقام البوت.'); return true; }
 
     try {
         if (action === 'ارفع') {
@@ -380,4 +177,4 @@ async function handleGroupManage(sock, chatId, senderJid, rawText, message) {
     return true;
 }
 
-module.exports = { handleGroupManage, listGroups };
+module.exports = { handleGroupManage };

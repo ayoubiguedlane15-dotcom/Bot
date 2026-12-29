@@ -1,3 +1,4 @@
+const { fetchGroups } = require('../lib/groupFetch');
 /**
  * 🤖 كاشف البوتات — يفحص أعضاء القروبات كل 5 ثواني، ويفحص أي عضو جديد فور دخوله.
  * يكشف الأرقام اللي عندها أجهزة مرتبطة (companion devices).
@@ -31,9 +32,7 @@ const CMD = '.كشف_البوتات';
 const TICK_MS = 5000;                      // الفحص كل 5 ثواني
 const LOOKUPS_PER_TICK = 20;               // أقصى عدد أرقام نفحص أجهزتها بكل دورة (طلب شبكة واحد)
 const DEVICE_TTL_MS = 2 * 60 * 60 * 1000;  // نعيد فحص الرقم بعد ساعتين
-const GROUPS_TTL_MS = 10 * 60 * 1000;      // نحدّث قائمة القروبات كل 10 دقايق (تخفيف rate-overlimit)
-const GROUPS_BACKOFF_BASE_MS = 60 * 1000;  // أول انتظار عند فشل جلب القروبات: دقيقة
-const GROUPS_BACKOFF_MAX_MS = 15 * 60 * 1000; // أقصى انتظار عند تكرار الفشل: 15 دقيقة
+const GROUPS_TTL_MS = 2 * 60 * 1000;       // نحدّث قائمة القروبات كل دقيقتين
 const MAX_KICKS_PER_TICK = 3;              // حماية من الطرد الجماعي المفاجئ
 const KICK_MEMORY_MS = 10 * 60 * 1000;     // ما نطرد نفس الشخص من نفس القروب مرتين خلال 10 دقايق
 const JOIN_DEDUPE_MS = 15 * 1000;          // نفس حدث الدخول يوصل من كل رقم مربوط، نعالجه مرة
@@ -160,7 +159,6 @@ class BotDetector {
         this.deviceCache = new Map();   // رقم -> { linked, at }
         this.priority = new Set();      // أرقام نفحصها أول
         this.groupCache = new Map();    // sock -> { at, groups }
-        this.groupFetchBackoff = new Map(); // sock -> { nextAt, fails }
         this.recentKicks = new Map();   // gid|jid -> ts
         this.joinSeen = new Map();      // gid|digits -> { at, result }
         this.flagged = new Map();       // رقم -> { linked, admin, gids: Set }
@@ -228,25 +226,16 @@ class BotDetector {
             own.forEach(d => this.ownDigits.add(d));
 
             let entry = this.groupCache.get(sock);
-            const bo = this.groupFetchBackoff.get(sock);
-            const now = this.now();
-            const needFetch = !entry || now - entry.at > GROUPS_TTL_MS;
-            const inBackoff = bo && now < bo.nextAt;
-
-            if (needFetch && !inBackoff) {
+            if (!entry || this.now() - entry.at > GROUPS_TTL_MS) {
                 try {
-                    const groups = await sock.groupFetchAllParticipating();
-                    entry = { at: now, groups: groups || {} };
+                    const groups = await fetchGroups(sock, { force: true });
+                    entry = { at: this.now(), groups: groups || {} };
                     this.groupCache.set(sock, entry);
-                    this.groupFetchBackoff.delete(sock);
                 } catch (e) {
-                    const fails = (bo?.fails || 0) + 1;
-                    const waitMs = Math.min(GROUPS_BACKOFF_MAX_MS, GROUPS_BACKOFF_BASE_MS * Math.pow(2, fails - 1));
-                    this.groupFetchBackoff.set(sock, { nextAt: now + waitMs, fails });
-                    this.log(`تعذر جلب القروبات: ${e.message} (محاولة ${fails}، انتظار ${Math.round(waitMs / 60000)} دقيقة)`);
+                    this.log(`تعذر جلب القروبات: ${e.message}`);
+                    if (!entry) continue;
                 }
             }
-            if (!entry) continue;
 
             for (const [gid, meta] of Object.entries(entry.groups)) {
                 if (!byGid.has(gid)) byGid.set(gid, { gid, meta, actors: [] });
@@ -257,7 +246,6 @@ class BotDetector {
         }
 
         for (const s of [...this.groupCache.keys()]) if (!socks.includes(s)) this.groupCache.delete(s);
-        for (const s of [...this.groupFetchBackoff.keys()]) if (!socks.includes(s)) this.groupFetchBackoff.delete(s);
         return byGid;
     }
 
@@ -796,16 +784,6 @@ function enqueueJoiners(participants) {
     try { getDetector().enqueue(participants); } catch (e) { /* تجاهل */ }
 }
 
-function getCachedGroupsForSock(sock) {
-    try {
-        const entry = _detector?.groupCache?.get(sock);
-        if (!entry || !entry.groups) return null;
-        return { groups: entry.groups, at: entry.at };
-    } catch (e) {
-        return null;
-    }
-}
-
 module.exports = {
     BotDetector,
     phoneDigitsOf,
@@ -817,6 +795,5 @@ module.exports = {
     enqueueJoiners,
     learnFromMessage,
     fillLidMappings,
-    getCachedGroupsForSock,
     TICK_MS,
 };

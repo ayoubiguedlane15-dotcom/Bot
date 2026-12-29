@@ -3922,6 +3922,7 @@ const MUSIC_MAX_SECONDS = 15 * 60;
 function getYoutubeCookiesPath() {
     const candidates = [
         process.env.YOUTUBE_COOKIES_PATH,
+        path.join(__dirname, '..', 'data', 'youtube_cookies.netscape.txt'),
         path.join(__dirname, '..', 'cookies.txt'),
         path.join(__dirname, '..', 'youtube_cookies.txt')
     ].filter(Boolean);
@@ -4179,13 +4180,13 @@ async function handleMusicSearch(
             senderJid,
             message,
             'perm_music',
-            'موسيقى'
+            'صوت'
         )
     ) return;
 
     const query =
         String(rawText || '')
-            .replace(/^[.\s]*(?:موسيقى|موسيقا|موسيقي)\s*/i, '')
+            .replace(/^[.\s]*(?:صوت)\s*/i, '')
             .trim();
 
     const quoted = { quoted: message };
@@ -4194,7 +4195,7 @@ async function handleMusicSearch(
         await safeSend(
             sock,
             chatId,
-            { text: '❌ اكتب اسم الأغنية\nمثال: *.موسيقى اسم الاغنية*' },
+            { text: '❌ اكتب اسم الأغنية\nمثال: *.صوت اسم الاغنية*' },
             quoted
         );
 
