@@ -3099,6 +3099,128 @@ function shouldSendLinkVideoAsDocument(buffer) {
     return markers.some((marker) => head.includes(Buffer.from(marker)));
 }
 
+// ============================================================
+// تحميل انستقرام (ريلز / فيديو بوست)
+// ============================================================
+
+// المتغير جاهز: مكان yt-dlp (ينزل تلقائياً أول مرة، بدون أي أوامر)
+const YTDLP_PATH = process.env.YTDLP_PATH
+    ? path.resolve(process.env.YTDLP_PATH)
+    : path.join(__dirname, '..', process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp');
+
+let ytdlpDownload = null;
+
+function ytdlpAssetName() {
+    if (process.platform === 'win32') return 'yt-dlp.exe';
+    if (process.platform === 'darwin') return 'yt-dlp_macos';
+
+    const arm = process.arch === 'arm64';
+    // Alpine وأمثاله يحتاجون نسخة musl
+    if (fs.existsSync('/etc/alpine-release')) {
+        return arm ? 'yt-dlp_musllinux_aarch64' : 'yt-dlp_musllinux';
+    }
+    return arm ? 'yt-dlp_linux_aarch64' : 'yt-dlp_linux';
+}
+
+async function ensureYtdlp() {
+    // Termux (أندرويد): النسخ الجاهزة ما تشتغل عليه، نستخدم المثبت بالجهاز
+    if (process.platform === 'android' && !process.env.YTDLP_PATH) return 'yt-dlp';
+    if (fs.existsSync(YTDLP_PATH)) return YTDLP_PATH;
+
+    if (!ytdlpDownload) {
+        ytdlpDownload = (async () => {
+            const partPath = `${YTDLP_PATH}.part`;
+            console.log('[Instagram] جاري تنزيل yt-dlp لأول مرة...');
+
+            const response = await axios.get(
+                `https://github.com/yt-dlp/yt-dlp/releases/latest/download/${ytdlpAssetName()}`,
+                { responseType: 'stream', timeout: 120000 }
+            );
+
+            await require('stream/promises').pipeline(
+                response.data,
+                fs.createWriteStream(partPath)
+            );
+
+            fs.chmodSync(partPath, 0o755);
+            fs.renameSync(partPath, YTDLP_PATH);
+            console.log('[Instagram] تم تنزيل yt-dlp');
+        })().finally(() => {
+            ytdlpDownload = null;
+        });
+    }
+
+    await ytdlpDownload;
+    return YTDLP_PATH;
+}
+
+const INSTAGRAM_URL_PATTERN =
+    /^https?:\/\/(?:[\w-]+\.)?(?:instagram\.com|instagr\.am)\//i;
+
+function runInstagramYtdlp(binary, url, dir) {
+    let ffmpegPath = process.env.FFMPEG_PATH || null;
+    try {
+        ffmpegPath = require('ffmpeg-static') || ffmpegPath;
+    } catch (_) {}
+
+    const args = [
+        '--no-playlist', '--playlist-items', '1',
+        '--no-warnings', '--no-progress', '--no-cache-dir',
+        '--socket-timeout', '30', '--max-filesize', '50M',
+        '-o', path.join(dir, 'video.%(ext)s'),
+        // الدمج يحتاج ffmpeg، ومن دونه ناخذ ملف جاهز فيه الصوت والصورة
+        ...(ffmpegPath
+            ? ['-f', 'bestvideo[vcodec^=avc1]+bestaudio/best[ext=mp4]/best',
+                '--merge-output-format', 'mp4', '--ffmpeg-location', ffmpegPath]
+            : ['-f', 'best[ext=mp4]/best']),
+        '--', url
+    ];
+
+    return new Promise((resolve, reject) => {
+        const child = spawn(binary, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+        let errorText = '';
+        const timer = setTimeout(() => child.kill('SIGKILL'), 180000);
+
+        child.stderr.on('data', data => {
+            errorText = (errorText + data).slice(-2000);
+        });
+
+        child.on('error', error => {
+            clearTimeout(timer);
+            reject(error);
+        });
+
+        child.on('close', code => {
+            clearTimeout(timer);
+            if (code === 0) return resolve();
+            reject(new Error(errorText.trim().split('\n').pop() || 'انتهت مهلة التحميل'));
+        });
+    });
+}
+
+async function fetchInstagramVideo(url) {
+    const dir = fs.mkdtempSync(path.join(TEMP_DIR, 'insta_'));
+
+    try {
+        const binary = await ensureYtdlp();
+        await runHeavyJob(() => runInstagramYtdlp(binary, url, dir));
+
+        const file = path.join(dir, 'video.mp4');
+        if (!fs.existsSync(file)) {
+            throw new Error('ما طلع فيديو من رابط انستقرام');
+        }
+
+        return {
+            buffer: fs.readFileSync(file),
+            title: 'فيديو انستقرام'
+        };
+
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+}
+
+
 async function handleLinkDownload(
     sock,
     chatId,
@@ -3158,9 +3280,11 @@ async function handleLinkDownload(
     try {
         const media =
             await withTimeout(
-                fetchTiktokWithMultiSources(
-                    url
-                ),
+                INSTAGRAM_URL_PATTERN.test(url)
+                    ? fetchInstagramVideo(url)
+                    : fetchTiktokWithMultiSources(
+                        url
+                    ),
                 240000,
                 'link-download'
             );
