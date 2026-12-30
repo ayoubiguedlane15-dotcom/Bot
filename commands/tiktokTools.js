@@ -4997,6 +4997,9 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
         return reply('🖼️ رد على *ملصق* واكتب *.صورة* وأحوّله لك صورة (أو فيديو إذا كان متحرك).');
     }
 
+    // تشخيص: نعرف الحقول اللي يحملها الملصق (عشان نلقى إذا فيه صوت)
+    console.log('[STICKER→IMG] حقول الملصق:', Object.keys(st).join(', '), '| متحرك:', !!st.isAnimated);
+
     fs.mkdirSync(TEMP_DIR, { recursive: true });
     const dir = fs.mkdtempSync(path.join(TEMP_DIR, 'st2img_'));
 
@@ -5010,14 +5013,41 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
             const outPath = path.join(dir, 'out.mp4');
 
             const meta = await sharp(buf, { animated: true }).metadata();
-            const frameW = meta.width || 512;
-            const frameH = meta.pageHeight || meta.height || 512;
-            const raw = await sharp(buf, { animated: true }).ensureAlpha().raw().toBuffer();
-            fs.writeFileSync(rawPath, raw);
+            // نحط خلفية سوداء بدل الشفافية (فيديو واتساب ما يدعم الشفافية، والبكسلات الشفافة كانت تطلع مشوهة)
+            const { data, info } = await sharp(buf, { animated: true })
+                .flatten({ background: { r: 0, g: 0, b: 0 } })
+                .raw()
+                .toBuffer({ resolveWithObject: true });
 
-            const delays = Array.isArray(meta.delay) && meta.delay.length ? meta.delay : [100];
-            const avgMs = delays.reduce((x, y) => x + y, 0) / delays.length || 100;
-            const fps = Math.max(1, Math.min(30, Math.round(1000 / avgMs)));
+            const frameW = info.width || meta.width || 512;
+            const frameH = info.pageHeight || meta.pageHeight || meta.height || 512;
+            const channels = info.channels || 3;
+            const frameBytes = frameW * frameH * channels;
+            const pages = Math.max(1, Math.floor(data.length / frameBytes));
+
+            // نوزّع كل فريم حسب مدته الأصلية على 30 فريم بالثانية، عشان الحركة توقيتها يكون صح
+            const TARGET_FPS = 30;
+            const frameMs = 1000 / TARGET_FPS;
+            const delays = Array.isArray(meta.delay) ? meta.delay : [];
+            // نبني الجدول الزمني للفريمات الأصلية، وبعدين نطلع فريم لكل 1/30 ثانية من الفريم اللي يغطي ذلك الوقت
+            const starts = [];
+            let acc = 0;
+            for (let i = 0; i < pages; i++) {
+                starts.push(acc);
+                acc += delays[i] || frameMs;
+            }
+            const totalMs = acc;
+            const outCount = Math.max(1, Math.round(totalMs / frameMs));
+            const chunks = [];
+            let idx = 0;
+            for (let k = 0; k < outCount; k++) {
+                const t = k * frameMs;
+                while (idx + 1 < pages && starts[idx + 1] <= t) idx++;
+                chunks.push(data.subarray(idx * frameBytes, (idx + 1) * frameBytes));
+            }
+            fs.writeFileSync(rawPath, Buffer.concat(chunks));
+            const fps = TARGET_FPS;
+            const pixFmt = channels === 4 ? 'rgba' : 'rgb24';
 
             // نجرب libx264 أولاً، وإذا النسخة المركبة من ffmpeg ما فيها، نرجع لـ mpeg4 (موجود دايماً)
             const encoders = ['libx264', 'mpeg4'];
@@ -5028,12 +5058,12 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
                 try {
                     try { fs.rmSync(outPath, { force: true }); } catch (_) {}
                     const codecArgs = enc === 'libx264'
-                        ? ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']
-                        : ['-c:v', 'mpeg4', '-q:v', '3', '-pix_fmt', 'yuv420p'];
+                        ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p']
+                        : ['-c:v', 'mpeg4', '-q:v', '2', '-pix_fmt', 'yuv420p'];
 
                     await runHeavyJob(() => runFfmpegCmd([
                         '-f', 'rawvideo',
-                        '-pix_fmt', 'rgba',
+                        '-pix_fmt', pixFmt,
                         '-s', `${frameW}x${frameH}`,
                         '-framerate', String(fps),
                         '-i', rawPath,
