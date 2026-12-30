@@ -76,7 +76,13 @@ const FEATURE_NAMES = {
         'تحويل الملصقات',
 
     perm_music:
-        'البحث عن الموسيقى'
+        'البحث عن الموسيقى',
+
+    perm_extract:
+        'استخراج الصوت',
+
+    perm_sticker_img:
+        'تحويل الملصق لصورة'
 };
 
 /* =========================
@@ -3083,6 +3089,38 @@ function clearPendingSearch(
         chatId
     );
 }
+// ترميزات ما يشتغلها واتساب غالباً (HEVC / AV1 / VP9): نحولها لـ H.264
+function hasUnplayableCodecMarker(buffer) {
+    if (!Buffer.isBuffer(buffer)) return false;
+    const head = buffer.subarray(0, Math.min(buffer.length, 2 * 1024 * 1024));
+    return ['hvc1', 'hev1', 'av01', 'vp09'].some((m) => head.includes(Buffer.from(m)));
+}
+
+// يجهز فيديو انستقرام عشان يشتغل بعد الإرسال:
+// - إذا فيه ترميز ما يشتغل: تحويل لـ H.264 (جودة عالية)
+// - غير كذا: تعديل الحاوية بس (faststart) بدون ما تنزل الجودة
+async function makeInstagramPlayable(buffer) {
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(TEMP_DIR, 'insta_fix_'));
+    const inPath = path.join(dir, 'in.mp4');
+    const outPath = path.join(dir, 'out.mp4');
+    try {
+        fs.writeFileSync(inPath, buffer);
+        const transcode = hasUnplayableCodecMarker(buffer);
+        const args = transcode
+            ? ['-i', inPath, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20',
+               '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k',
+               '-movflags', '+faststart', outPath]
+            : ['-i', inPath, '-c', 'copy', '-movflags', '+faststart', outPath];
+        await runHeavyJob(() => runFfmpegCmd(args));
+        const out = fs.readFileSync(outPath);
+        if (!out || out.length < 12) throw new Error('الملف المجهز فارغ');
+        return out;
+    } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+    }
+}
+
 // أرسل الفيديوهات الثقيلة كمستند حتى لا يعتمد المستلم على مشغّل فيديو واتساب.
 // الإرسال كمستند يحافظ على الملف الأصلي؛ لا يوجد ضغط أو إعادة ترميز هنا.
 function shouldSendLinkVideoAsDocument(buffer) {
@@ -3310,12 +3348,25 @@ async function handleLinkDownload(
             caption: `📎 أرسلت الفيديو كملف للحفاظ على جودته الأصلية وتفادي مشاكل التشغيل.\n🎬 ${title}`
         };
 
-        // انستقرام يرسل كفيديو عادي، وإذا فشل الإرسال يرجع يرسله كملف.
+        // انستقرام: نجهزه عشان يشتغل في واتساب ونرسله كفيديو عادي؛ إذا التجهيز فشل نرسله كملف.
         const isInstagram = INSTAGRAM_URL_PATTERN.test(url);
+        let videoBuffer = media.buffer;
+        let sendAsDocument = false;
 
-        // لا نعيد ترميز الفيديو مطلقًا حتى لا تنخفض الجودة.
-        // نرسل الترميزات/الدقات الأكثر عرضة لمشاكل التشغيل كملف، والباقي كفيديو عادي.
-        if (!isInstagram && shouldSendLinkVideoAsDocument(media.buffer)) {
+        if (isInstagram) {
+            try {
+                videoBuffer = await makeInstagramPlayable(media.buffer);
+            } catch (prepError) {
+                console.warn('[Instagram] تعذر تجهيز الفيديو، نرسله كملف:', prepError.message);
+                sendAsDocument = true;
+            }
+        } else {
+            // لا نعيد ترميز الفيديو مطلقًا حتى لا تنخفض الجودة.
+            // نرسل الترميزات/الدقات الأكثر عرضة لمشاكل التشغيل كملف، والباقي كفيديو عادي.
+            sendAsDocument = shouldSendLinkVideoAsDocument(media.buffer);
+        }
+
+        if (sendAsDocument) {
             await safeSend(
                 sock,
                 chatId,
@@ -3328,7 +3379,7 @@ async function handleLinkDownload(
                     sock,
                     chatId,
                     {
-                        video: media.buffer,
+                        video: videoBuffer,
                         mimetype: 'video/mp4',
                         caption: media.title || '🎬 تم التحميل',
                         ptv: false
@@ -3780,7 +3831,7 @@ async function stickerEncodeOnce(inPath, outPath, crop, seconds, fps, size, q) {
         '-i', inPath,
         '-t', String(seconds),
         '-an',
-        '-vf', `fps=${fps},${fit}`,
+        '-vf', `setpts=PTS-STARTPTS,fps=${fps},${fit}`,
         '-c:v', 'libwebp',
         '-loop', '0',
         '-lossless', '0',
@@ -3830,6 +3881,7 @@ async function stickerExtractAudio(inPath, outPath) {
             '-i', inPath,
             '-t', String(STICKER_AUDIO_SECONDS),
             '-vn',
+            '-af', 'asetpts=PTS-STARTPTS',
             '-c:a', 'libopus', '-b:a', '64k', '-ac', '2', '-ar', '48000',
             '-f', 'ogg', pass1
         ]);
@@ -4868,7 +4920,126 @@ async function handleSearchSelection(
     }
 }
 
+/* =========================
+   صلاحيات: استخراج الصوت + تحويل الملصق لصورة/فيديو
+   ========================= */
+
+// .استخراج (بالرد على فيديو): يرسل الصوت كملف صوتي
+async function handleExtractAudio(sock, chatId, senderJid, message) {
+    if (
+        !await requirePermission(
+            sock, chatId, senderJid, message,
+            'perm_extract', 'استخراج'
+        )
+    ) return;
+
+    const reply = text => safeSend(sock, chatId, { text }, { quoted: message });
+
+    const m = stickerUnwrap(message?.message);
+    const ctx = m.extendedTextMessage?.contextInfo || m.videoMessage?.contextInfo || null;
+    const q = ctx?.quotedMessage ? stickerUnwrap(ctx.quotedMessage) : null;
+    const video = m.videoMessage || q?.videoMessage || null;
+
+    if (!video) {
+        return reply('🎧 رد على *فيديو* واكتب *.استخراج* وأرسل لك الصوت.');
+    }
+
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(TEMP_DIR, 'extract_'));
+    const inPath = path.join(dir, 'in.mp4');
+    const outPath = path.join(dir, 'out.mp3');
+
+    try {
+        const buf = await stickerDownload(video, 'video', 25 * 1024 * 1024);
+        fs.writeFileSync(inPath, buf);
+
+        await runHeavyJob(() => runFfmpegCmd([
+            '-i', inPath,
+            '-vn',
+            '-c:a', 'libmp3lame',
+            '-b:a', '128k',
+            outPath
+        ]));
+
+        const audio = fs.readFileSync(outPath);
+        if (!audio || audio.length < 100) throw new Error('الملف الصوتي فارغ');
+
+        await safeSend(sock, chatId, {
+            audio,
+            mimetype: 'audio/mpeg',
+            fileName: 'audio.mp3'
+        }, { quoted: message });
+    } catch (err) {
+        console.error('[EXTRACT] فشل استخراج الصوت:', err?.message || err);
+        await reply('❌ ما قدرت أستخرج الصوت، يمكن الفيديو ما فيه صوت أو حجمه كبير.');
+    } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+    }
+}
+
+// .صورة (بالرد على ملصق): العادي يطلع صورة، والمتحرك يطلع فيديو
+async function handleStickerToImage(sock, chatId, senderJid, message) {
+    if (
+        !await requirePermission(
+            sock, chatId, senderJid, message,
+            'perm_sticker_img', 'صورة'
+        )
+    ) return;
+
+    const reply = text => safeSend(sock, chatId, { text }, { quoted: message });
+
+    const m = stickerUnwrap(message?.message);
+    const ctx = m.extendedTextMessage?.contextInfo || null;
+    const q = ctx?.quotedMessage ? stickerUnwrap(ctx.quotedMessage) : null;
+    const st = q?.stickerMessage || null;
+
+    if (!st) {
+        return reply('🖼️ رد على *ملصق* واكتب *.صورة* وأحوّله لك صورة (أو فيديو إذا كان متحرك).');
+    }
+
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(TEMP_DIR, 'st2img_'));
+
+    try {
+        const buf = await stickerDownload(st, 'sticker', 5 * 1024 * 1024);
+
+        if (st.isAnimated) {
+            const inPath = path.join(dir, 'in.webp');
+            const outPath = path.join(dir, 'out.mp4');
+            fs.writeFileSync(inPath, buf);
+
+            await runHeavyJob(() => runFfmpegCmd([
+                '-i', inPath,
+                '-an',
+                '-c:v', 'libx264',
+                '-pix_fmt', 'yuv420p',
+                '-movflags', '+faststart',
+                outPath
+            ]));
+
+            const video = fs.readFileSync(outPath);
+            await safeSend(sock, chatId, {
+                video,
+                mimetype: 'video/mp4'
+            }, { quoted: message });
+        } else {
+            const png = await sharp(buf).png().toBuffer();
+            await safeSend(sock, chatId, {
+                image: png,
+                mimetype: 'image/png'
+            }, { quoted: message });
+        }
+    } catch (err) {
+        console.error('[STICKER→IMG] فشل التحويل:', err?.message || err);
+        await reply('❌ ما قدرت أحول الملصق، جرب ملصق ثاني.');
+    } finally {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+    }
+}
+
 module.exports = {
+    handleExtractAudio,
+    handleStickerToImage,
     handleTiktokEdit,
     handleTiktokSearch,
     handleLinkDownload,

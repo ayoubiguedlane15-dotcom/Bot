@@ -68,7 +68,9 @@ const PERM_ITEMS = {
     perm_tiktok_search: { key: 'perm_tiktok_search', usage: '.بحث <كلمة البحث>' },
     perm_music        : { key: 'perm_music',         usage: '.صوت <اسم الأغنية>' },
     perm_sona         : { key: 'perm_sona',          usage: '.سونا <رسالتك> أو منشن/رد على البوت' },
-    perm_link_dl      : { key: 'perm_link_dl',       usage: '.رابط <رابط الفيديو>' }
+    perm_link_dl      : { key: 'perm_link_dl',       usage: '.رابط <رابط الفيديو>' },
+    perm_extract      : { key: 'perm_extract',       usage: '.استخراج (بالرد على فيديو)' },
+    perm_sticker_img  : { key: 'perm_sticker_img',   usage: '.صورة (بالرد على ملصق)' }
 };
 
 // VIP — يفعّل كل الصلاحيات المؤقتة أعلاه دفعة واحدة لمدة أسبوع (7 أيام) بدل 24 ساعة
@@ -552,6 +554,7 @@ const CATEGORY_MAP = {
     perm_tiktok_search: '⏳ صلاحيات مؤقتة', perm_music: '⏳ صلاحيات مؤقتة',
     perm_sona: '⏳ صلاحيات مؤقتة',
     perm_link_dl: '⏳ صلاحيات مؤقتة',
+    perm_extract: '⏳ صلاحيات مؤقتة', perm_sticker_img: '⏳ صلاحيات مؤقتة',
     bet: '🎰 الرهانات',
     vip: '👑 صلاحية النخبة',
 };
@@ -668,7 +671,8 @@ ${sections}
 // أنواع ما يفيد تشتري منها أكثر من وحدة بنفس اللحظة (صلاحية مؤقتة/عضوية تُفعَّل وتُجدَّد بالوقت مو بالعدد)
 const NO_MULTI_BUY_TYPES = new Set([
     'vip',
-    'perm_tiktok_edit', 'perm_sticker', 'perm_tiktok_search', 'perm_music', 'perm_sona', 'perm_link_dl'
+    'perm_tiktok_edit', 'perm_sticker', 'perm_tiktok_search', 'perm_music', 'perm_sona', 'perm_link_dl',
+    'perm_extract', 'perm_sticker_img'
 ]);
 const MAX_BUY_QUANTITY = 50;
 
@@ -2600,6 +2604,12 @@ async function handleDeleteMyData(sock, chatId, senderJid, rawText, message) {
     const u = getUserForDelete(n);
     if (u && u.loan && u.loan.owed > 0) {
         await reply('🚫 عليك قرض لسا ما سدّدته، ما تقدر تحذف بياناتك قبل ما تسدّده.\n💳 سدّد بـ *.بنك سداد*');
+        return;
+    }
+    const now = Date.now();
+    if ((u?.effects?.shopBanned && now < u.effects.shopBanned.expiresAt) ||
+        (u?.effects?.shopMuted && now < u.effects.shopMuted.expiresAt)) {
+        await reply('🚫 ما تقدر تحذف بياناتك وأنت عليك عقوبة بالمتجر (حظر أو كتم)، انتظر تنتهي أول.');
         return;
     }
     const key = 'alldata:' + n;
