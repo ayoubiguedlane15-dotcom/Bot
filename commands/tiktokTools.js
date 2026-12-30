@@ -79,10 +79,7 @@ const FEATURE_NAMES = {
         'البحث عن الموسيقى',
 
     perm_extract:
-        'استخراج الصوت',
-
-    perm_sticker_img:
-        'تحويل الملصق لصورة'
+        'استخراج الصوت'
 };
 
 /* =========================
@@ -4982,7 +4979,7 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
     if (
         !await requirePermission(
             sock, chatId, senderJid, message,
-            'perm_sticker_img', 'صورة'
+            'perm_sticker', 'ملصق_تحويل'
         )
     ) return;
 
@@ -5007,13 +5004,12 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
         const buf = await stickerDownload(st, 'sticker', 5 * 1024 * 1024);
 
         if (st.isAnimated) {
-            // ffmpeg ما يقرأ الـ WebP المتحرك (يقرأ أول فريم بس)، فنفكّ الفريمات بـ sharp
-            // ونمرّرها لـ ffmpeg كبيانات خام، وبعدين نحولها لفيديو
+            // ffmpeg ما يقرأ الـ WebP المتحرك، فنفك الفريمات بـ sharp ونمررها لـ ffmpeg كبيانات خام
             const rawPath = path.join(dir, 'frames.raw');
             const outPath = path.join(dir, 'out.mp4');
 
             const meta = await sharp(buf, { animated: true }).metadata();
-            // نحط خلفية سوداء بدل الشفافية (فيديو واتساب ما يدعم الشفافية، والبكسلات الشفافة كانت تطلع مشوهة)
+            // خلفية سوداء بدل الشفافية (فيديو واتساب ما يدعمها)
             const { data, info } = await sharp(buf, { animated: true })
                 .flatten({ background: { r: 0, g: 0, b: 0 } })
                 .raw()
@@ -5025,49 +5021,47 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
             const frameBytes = frameW * frameH * channels;
             const pages = Math.max(1, Math.floor(data.length / frameBytes));
 
-            // نوزّع كل فريم حسب مدته الأصلية على 30 فريم بالثانية، عشان الحركة توقيتها يكون صح
-            const TARGET_FPS = 30;
-            const frameMs = 1000 / TARGET_FPS;
-            const delays = Array.isArray(meta.delay) ? meta.delay : [];
-            // نبني الجدول الزمني للفريمات الأصلية، وبعدين نطلع فريم لكل 1/30 ثانية من الفريم اللي يغطي ذلك الوقت
-            const starts = [];
-            let acc = 0;
-            for (let i = 0; i < pages; i++) {
-                starts.push(acc);
-                acc += delays[i] || frameMs;
-            }
-            const totalMs = acc;
-            const outCount = Math.max(1, Math.round(totalMs / frameMs));
-            const chunks = [];
-            let idx = 0;
-            for (let k = 0; k < outCount; k++) {
-                const t = k * frameMs;
-                while (idx + 1 < pages && starts[idx + 1] <= t) idx++;
-                chunks.push(data.subarray(idx * frameBytes, (idx + 1) * frameBytes));
-            }
-            fs.writeFileSync(rawPath, Buffer.concat(chunks));
-            const fps = TARGET_FPS;
+            // نكتب كل فريم أصلي مرة وحدة (بدون تكرار)، ونعرف سرعته الأصلية
+            fs.writeFileSync(rawPath, data.subarray(0, pages * frameBytes));
+            const delays = Array.isArray(meta.delay) && meta.delay.length ? meta.delay : [];
+            const avgMs = delays.length
+                ? delays.reduce((x, y) => x + (y || 0), 0) / delays.length
+                : 100;
+            const srcFps = Math.max(1, Math.min(60, Math.round(1000 / (avgMs || 100))));
+            const totalSec = pages / srcFps;
             const pixFmt = channels === 4 ? 'rgba' : 'rgb24';
 
-            // نجرب libx264 أولاً، وإذا النسخة المركبة من ffmpeg ما فيها، نرجع لـ mpeg4 (موجود دايماً)
-            const encoders = ['libx264', 'mpeg4'];
+            // أولوية الجودة: نولّد فريمات وسيطة لكل ملصق أقل من 60 فريم بالثانية، ونطلع 60 فريم
+            // (التحويل يتأخر، بس الحركة أنعم والجودة أعلى)
+            const TARGET_FPS = 60;
+            const canInterpolate = srcFps < TARGET_FPS;
+            const interpFilter = `minterpolate=fps=${TARGET_FPS}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:mb_size=8`;
+            const dupFilter = `fps=${TARGET_FPS}`;
+
+            const attempts = [];
+            for (const enc of ['libx264', 'mpeg4']) {
+                if (canInterpolate) attempts.push({ enc, vf: interpFilter });
+                attempts.push({ enc, vf: dupFilter });
+            }
+
             let video = null;
             let lastErr = null;
 
-            for (const enc of encoders) {
+            for (const at of attempts) {
                 try {
                     try { fs.rmSync(outPath, { force: true }); } catch (_) {}
-                    const codecArgs = enc === 'libx264'
-                        ? ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p']
-                        : ['-c:v', 'mpeg4', '-q:v', '2', '-pix_fmt', 'yuv420p'];
+                    const codecArgs = at.enc === 'libx264'
+                        ? ['-c:v', 'libx264', '-preset', 'slower', '-crf', '14', '-tune', 'animation', '-pix_fmt', 'yuv420p']
+                        : ['-c:v', 'mpeg4', '-q:v', '1', '-pix_fmt', 'yuv420p'];
 
                     await runHeavyJob(() => runFfmpegCmd([
                         '-f', 'rawvideo',
                         '-pix_fmt', pixFmt,
                         '-s', `${frameW}x${frameH}`,
-                        '-framerate', String(fps),
+                        '-framerate', String(srcFps),
                         '-i', rawPath,
                         '-an',
+                        '-vf', at.vf,
                         ...codecArgs,
                         '-movflags', '+faststart',
                         outPath
@@ -5080,7 +5074,7 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
                     }
                 } catch (encErr) {
                     lastErr = encErr;
-                    console.warn(`[STICKER→IMG] فشل ${enc}:`, encErr?.message || encErr);
+                    console.warn(`[STICKER→IMG] فشلت المحاولة (${at.enc}, ${at.vf.split('=')[0]}):`, encErr?.message || encErr);
                 }
             }
 
