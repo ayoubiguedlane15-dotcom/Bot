@@ -5004,9 +5004,20 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
         const buf = await stickerDownload(st, 'sticker', 5 * 1024 * 1024);
 
         if (st.isAnimated) {
-            const inPath = path.join(dir, 'in.webp');
+            // ffmpeg ما يقرأ الـ WebP المتحرك (يقرأ أول فريم بس)، فنفكّ الفريمات بـ sharp
+            // ونمرّرها لـ ffmpeg كبيانات خام، وبعدين نحولها لفيديو
+            const rawPath = path.join(dir, 'frames.raw');
             const outPath = path.join(dir, 'out.mp4');
-            fs.writeFileSync(inPath, buf);
+
+            const meta = await sharp(buf, { animated: true }).metadata();
+            const frameW = meta.width || 512;
+            const frameH = meta.pageHeight || meta.height || 512;
+            const raw = await sharp(buf, { animated: true }).ensureAlpha().raw().toBuffer();
+            fs.writeFileSync(rawPath, raw);
+
+            const delays = Array.isArray(meta.delay) && meta.delay.length ? meta.delay : [100];
+            const avgMs = delays.reduce((x, y) => x + y, 0) / delays.length || 100;
+            const fps = Math.max(1, Math.min(30, Math.round(1000 / avgMs)));
 
             // نجرب libx264 أولاً، وإذا النسخة المركبة من ffmpeg ما فيها، نرجع لـ mpeg4 (موجود دايماً)
             const encoders = ['libx264', 'mpeg4'];
@@ -5016,11 +5027,22 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
             for (const enc of encoders) {
                 try {
                     try { fs.rmSync(outPath, { force: true }); } catch (_) {}
-                    const args = enc === 'libx264'
-                        ? ['-i', inPath, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]
-                        : ['-i', inPath, '-an', '-c:v', 'mpeg4', '-q:v', '3', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath];
+                    const codecArgs = enc === 'libx264'
+                        ? ['-c:v', 'libx264', '-pix_fmt', 'yuv420p']
+                        : ['-c:v', 'mpeg4', '-q:v', '3', '-pix_fmt', 'yuv420p'];
 
-                    await runHeavyJob(() => runFfmpegCmd(args));
+                    await runHeavyJob(() => runFfmpegCmd([
+                        '-f', 'rawvideo',
+                        '-pix_fmt', 'rgba',
+                        '-s', `${frameW}x${frameH}`,
+                        '-framerate', String(fps),
+                        '-i', rawPath,
+                        '-an',
+                        ...codecArgs,
+                        '-movflags', '+faststart',
+                        outPath
+                    ]));
+
                     const out = fs.readFileSync(outPath);
                     if (out && out.length > 100) {
                         video = out;
