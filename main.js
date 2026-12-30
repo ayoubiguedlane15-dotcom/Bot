@@ -142,7 +142,7 @@ registerLoanLiquidator((jid, amount) => {
     return got;
 });
 const { fetchGroups } = require('./lib/groupFetch');
-const { handleTiktokEdit, handleTiktokSearch, handleLinkDownload, handleSticker, handleMusicSearch, handleSearchSelection, isPendingSearchActive } = require('./commands/tiktokTools');
+const { handleTiktokEdit, handleTiktokSearch, handleLinkDownload, handleSticker, handleMusicSearch, handleSearchSelection, isPendingSearchActive, handleExtractAudio, handleStickerToImage } = require('./commands/tiktokTools');
 // البوت الثاني — للحصول على رقمه لحمايته
 let _getBot2Jid = null;
 try { _getBot2Jid = require('./main2').getBot2Jid; } catch(e) {}
@@ -827,7 +827,7 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         const SHOP_PREFIXES = [
             '.تسجيل', '.تغيير لقب', '.لقب', '.نقاطي', '.مشترياتي', '.مخزني', '.قسائمي', '.صلاحياتي', '.تمديد',
             '.متجر', '.شراء', '.رهان', '.استخدم', '.تحويل', '.صدارة', '.اعضاء', '.عملة', '.ايداع', '.سحب', '.مسح',
-            '.تيك', '.ايديت', '.بحث', '.ملصق', '.صوت', '.صورة', '.بنك', '.فعاليات', '.احصائيات',
+            '.تيك', '.ايديت', '.بحث', '.ملصق', '.صوت', '.صورة', '.استخراج', '.بنك', '.فعاليات', '.احصائيات',
             // 🌾 المزرعة
             '.مزرعة',
             // 🏰 المملكة
@@ -906,6 +906,14 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         }
         if (text.startsWith('.ملصق')) {
             await handleSticker(sock, chatId, senderId, message);
+            return;
+        }
+        if (text.startsWith('.استخراج')) {
+            await handleExtractAudio(sock, chatId, senderId, message);
+            return;
+        }
+        if (text === '.صورة') {
+            await handleStickerToImage(sock, chatId, senderId, message);
             return;
         }
         if (text.startsWith('.صوت')) {
