@@ -5008,16 +5008,32 @@ async function handleStickerToImage(sock, chatId, senderJid, message) {
             const outPath = path.join(dir, 'out.mp4');
             fs.writeFileSync(inPath, buf);
 
-            await runHeavyJob(() => runFfmpegCmd([
-                '-i', inPath,
-                '-an',
-                '-c:v', 'libx264',
-                '-pix_fmt', 'yuv420p',
-                '-movflags', '+faststart',
-                outPath
-            ]));
+            // نجرب libx264 أولاً، وإذا النسخة المركبة من ffmpeg ما فيها، نرجع لـ mpeg4 (موجود دايماً)
+            const encoders = ['libx264', 'mpeg4'];
+            let video = null;
+            let lastErr = null;
 
-            const video = fs.readFileSync(outPath);
+            for (const enc of encoders) {
+                try {
+                    try { fs.rmSync(outPath, { force: true }); } catch (_) {}
+                    const args = enc === 'libx264'
+                        ? ['-i', inPath, '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]
+                        : ['-i', inPath, '-an', '-c:v', 'mpeg4', '-q:v', '3', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath];
+
+                    await runHeavyJob(() => runFfmpegCmd(args));
+                    const out = fs.readFileSync(outPath);
+                    if (out && out.length > 100) {
+                        video = out;
+                        break;
+                    }
+                } catch (encErr) {
+                    lastErr = encErr;
+                    console.warn(`[STICKER→IMG] فشل ${enc}:`, encErr?.message || encErr);
+                }
+            }
+
+            if (!video) throw lastErr || new Error('ما طلع فيديو من الملصق المتحرك');
+
             await safeSend(sock, chatId, {
                 video,
                 mimetype: 'video/mp4'
