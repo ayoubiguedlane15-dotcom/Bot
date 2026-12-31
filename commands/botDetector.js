@@ -1,6 +1,6 @@
 const { fetchGroups } = require('../lib/groupFetch');
 /**
- * 🤖 كاشف البوتات — يفحص أعضاء القروبات كل 5 ثواني، ويفحص أي عضو جديد فور دخوله.
+ * 🤖 كاشف البوتات — يفحص أعضاء القروبات كل 3 ساعات، ويفحص أي عضو جديد فور دخوله.
  * يكشف الأرقام اللي عندها أجهزة مرتبطة (companion devices).
  *
  * ⚠️ واتساب ويب وديسكتوب أيضاً "أجهزة مرتبطة"، فأي شخص يستخدمهم ينكشف.
@@ -29,10 +29,11 @@ const LOG_FILE = path.join(DATA_DIR, 'botDetector.log');
 const LID_FILE = path.join(DATA_DIR, 'botDetector_lids.json');   // ربط المعرّف الخاص (LID) بالرقم
 const CMD = '.كشف_البوتات';
 
-const TICK_MS = 5000;                      // الفحص كل 5 ثواني
+const TICK_MS = 3 * 60 * 60 * 1000;        // الفحص الشامل كل 3 ساعات (الداخلين الجدد يتفحصو فوراً)
+const FIRST_TICK_MS = 5 * 60 * 1000;       // أول فحص بعد 5 دقايق من التشغيل
 const LOOKUPS_PER_TICK = 20;               // أقصى عدد أرقام نفحص أجهزتها بكل دورة (طلب شبكة واحد)
 const DEVICE_TTL_MS = 2 * 60 * 60 * 1000;  // نعيد فحص الرقم بعد ساعتين
-const GROUPS_TTL_MS = 2 * 60 * 1000;       // نحدّث قائمة القروبات كل دقيقتين
+const GROUPS_TTL_MS = 10 * 60 * 1000;      // نحدّث قائمة القروبات كل 10 دقايق
 const MAX_KICKS_PER_TICK = 3;              // حماية من الطرد الجماعي المفاجئ
 const KICK_MEMORY_MS = 10 * 60 * 1000;     // ما نطرد نفس الشخص من نفس القروب مرتين خلال 10 دقايق
 const JOIN_DEDUPE_MS = 15 * 1000;          // نفس حدث الدخول يوصل من كل رقم مربوط، نعالجه مرة
@@ -159,6 +160,7 @@ class BotDetector {
         this.deviceCache = new Map();   // رقم -> { linked, at }
         this.priority = new Set();      // أرقام نفحصها أول
         this.groupCache = new Map();    // sock -> { at, groups }
+        this.sharedMeta = new Map();    // gid -> { participants } نسخة وحدة لكل الأرقام
         this.recentKicks = new Map();   // gid|jid -> ts
         this.joinSeen = new Map();      // gid|digits -> { at, result }
         this.flagged = new Map();       // رقم -> { linked, admin, gids: Set }
@@ -228,8 +230,17 @@ class BotDetector {
             let entry = this.groupCache.get(sock);
             if (!entry || this.now() - entry.at > GROUPS_TTL_MS) {
                 try {
-                    const groups = await fetchGroups(sock, { force: true });
-                    entry = { at: this.now(), groups: groups || {} };
+                    const full = await fetchGroups(sock, { force: true, noCache: true });
+                    // فشل الجلب يرجّع فاضي: نخلي النسخة القديمة
+                    if (entry && !Object.keys(full || {}).length) throw new Error('نتيجة فارغة');
+                    const groups = {};
+                    for (const [gid, m] of Object.entries(full || {})) {
+                        const shared = this.sharedMeta.get(gid) || {};
+                        shared.participants = (m.participants || []).map(({ id, phoneNumber, jid, lid, admin }) => ({ id, phoneNumber, jid, lid, admin }));
+                        this.sharedMeta.set(gid, shared);
+                        groups[gid] = shared;
+                    }
+                    entry = { at: this.now(), groups };
                     this.groupCache.set(sock, entry);
                 } catch (e) {
                     this.log(`تعذر جلب القروبات: ${e.message}`);
@@ -246,6 +257,7 @@ class BotDetector {
         }
 
         for (const s of [...this.groupCache.keys()]) if (!socks.includes(s)) this.groupCache.delete(s);
+        for (const gid of [...this.sharedMeta.keys()]) if (!byGid.has(gid)) this.sharedMeta.delete(gid);
         return byGid;
     }
 
@@ -454,21 +466,28 @@ class BotDetector {
                 for (const d of [...this.flagged.keys()]) if (!current.has(d)) this.flagged.delete(d);
             }
 
-            const batch = this.collectPending(byGid).slice(0, LOOKUPS_PER_TICK);
-            if (batch.length) {
+            // كل دورة تفحص كل الأرقام، دفعة بعد دفعة
+            const pending = this.collectPending(byGid);
+            for (let i = 0; i < pending.length; i += LOOKUPS_PER_TICK) {
+                const batch = pending.slice(i, i + LOOKUPS_PER_TICK);
                 try {
                     await this.lookupDevices(socks[0], batch);
                     batch.forEach(d => this.priority.delete(d));
                 } catch (e) {
                     this.backoffUntil = this.now() + BACKOFF_MS;
-                    this.log(`تعذر فحص ${batch.length} رقم: ${e.message} — إيقاف مؤقت 30 ثانية`);
+                    this.log(`تعذر فحص ${batch.length} رقم: ${e.message} — الباقي في الدورة الجاية`);
+                    break;
                 }
+                if (i + LOOKUPS_PER_TICK < pending.length) await sleep(SCAN_BATCH_GAP_MS);
             }
 
             await this.enforce(byGid);
         } catch (e) {
             this.log(`خطأ بالفحص: ${e.message}`);
         } finally {
+            // ما نخليوش القروبات في الرام 3 ساعات
+            this.groupCache.clear();
+            this.sharedMeta.clear();
             this.running = false;
         }
     }
@@ -585,9 +604,9 @@ function getDetector() {
 function startBotDetector() {
     if (_started) return;
     _started = true;
-    setInterval(() => {
-        getDetector().tick().catch(e => writeLog(`خطأ بالمؤقت: ${e.message}`));
-    }, TICK_MS);
+    const run = () => getDetector().tick().catch(e => writeLog(`خطأ بالمؤقت: ${e.message}`));
+    setTimeout(run, FIRST_TICK_MS);
+    setInterval(run, TICK_MS);
 }
 
 // يحوّل أي JID (منه LID) لرقم هاتف عبر بيانات القروب
