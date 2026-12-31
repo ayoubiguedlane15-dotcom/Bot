@@ -540,6 +540,7 @@ async function startBot() {
 let _primaryPending = null;
 
 function linkPrimary(number) {
+    _opsNotifiedLinks.delete(number);
     if (_primaryPending) throw new Error('فيه ربط للرقم الأساسي قيد الانتظار، استنى شوية.');
     _primaryPending = number;
     const folder = path.join('.', 'sessions', number);
@@ -559,11 +560,28 @@ function linkPrimary(number) {
             isPrimary: true, web: true, phoneNumber: number, label: 'البوت الأساسي',
             onPairingCode: (code) => { if (!done) { done = true; clearTimeout(timer); resolve(code); } },
             onError: fail,
-            onOpen: async () => { _primaryPending = null; },
+            onOpen: async (sock) => { _primaryPending = null; await _notifyLinkedToOps(number, sock); },
             onAbandoned: () => { _primaryPending = null; linkedSessionsDb.clearPrimaryOverride(); },
             onLoggedOut: () => _handlePrimaryLoggedOut(number),
         });
     });
+}
+
+// يرسل لمركز العمليات: الرقم (مع + ورمز الدولة) واتربط بأي وقت. مرة وحدة لكل عملية ربط.
+const _opsNotifiedLinks = new Set();
+async function _notifyLinkedToOps(phoneNumber, sock) {
+    try {
+        if (_opsNotifiedLinks.has(phoneNumber)) return;
+        const logsGroupId = typeof global.getOpsGroupId === 'function' ? global.getOpsGroupId() : null;
+        if (!logsGroupId) return;
+        _opsNotifiedLinks.add(phoneNumber);
+        const time = new Date().toLocaleString('ar-SA', {
+            timeZone: 'Asia/Riyadh', year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        const text = `🔗 *رقم جديد اتربط*\n📱 الرقم: +${String(phoneNumber).replace(/\D/g, '')}\n⏰ الوقت: ${time}`;
+        await require('./lib/opsLogs').sendToOps({ logsGroupId, content: { text }, preferredSock: sock });
+    } catch (e) { /* ignore */ }
 }
 
 async function webLink(number) {
@@ -741,6 +759,7 @@ async function linkNewNumber(phoneNumber, notifyChatId, notifySock) {
 
     const sessionFolder = path.join('.', 'sessions', phoneNumber);
     linkedSessionsDb.addLinkedSession(phoneNumber, sessionFolder);
+    _opsNotifiedLinks.delete(phoneNumber);
 
     return new Promise((resolve, reject) => {
         let settled = false;
@@ -767,6 +786,7 @@ async function linkNewNumber(phoneNumber, notifyChatId, notifySock) {
             onOpen: async (sock) => {
                 activeLinkedSocks[phoneNumber] = sock;
                 linkedSessionsDb.updateSessionStatus(phoneNumber, 'connected');
+                await _notifyLinkedToOps(phoneNumber, sock);
                 if (notifySock && notifyChatId) {
                     try {
                         const { safeSend } = require('./lib/safeSend');
