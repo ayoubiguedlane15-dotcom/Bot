@@ -1,4 +1,6 @@
 const settings = {
+  // عنوان صفحة الربط العام كيما يبان في لوحة الاستضافة، مثال: 'http://node1.example.com:5418'
+  webUrl: '',
   packname: '𝑮𝑼𝑵𝑷𝑨𝑹𝑲',
   author: '‎',
   botName: "𝑮𝑼𝑵𝑷𝑨𝑹𝑲 𝑩𝑶𝑻",
