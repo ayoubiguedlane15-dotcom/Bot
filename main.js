@@ -17,15 +17,7 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     process.on(sig, () => { logEvent('SIGNAL', sig); process.exit(0); });
 }
 
-// ── حد الذاكرة: إذا تعدّى الحد، نطفي بشكل منظم (والاستضافة ترجعه) بدل ما تقتله فجأة ──
-const MEM_LIMIT_MB = parseInt(process.env.MEM_LIMIT_MB || '900', 10);
-setInterval(() => {
-    const rssMb = Math.round(process.memoryUsage().rss / 1048576);
-    if (rssMb > MEM_LIMIT_MB) {
-        logEvent('MEMORY-RESTART', `rss=${rssMb}MB > limit=${MEM_LIMIT_MB}MB`);
-        process.exit(1);
-    }
-}, 60 * 1000).unref();
+// حد الذاكرة صار في مكان واحد (bot.js → MEMORY_LIMIT_MB) ويحفظ البيانات قبل الخروج
 
 process.on('unhandledRejection', (reason) => {
     const _d = reason && reason.stack ? reason.stack : String(reason);
@@ -581,7 +573,7 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
     try {
         if (sock && typeof sock === 'object' && !botSweepStarted.has(sock)) {
             botSweepStarted.add(sock);
-            require('./commands/botDetector').startBotDetector(); // 🤖 كاشف البوتات (فحص كل 5 ثواني)
+            require('./commands/botDetector').startBotDetector(); // 🤖 كاشف البوتات (فحص كل 3 ساعات)
         }
         
         const { messages, type } = messageUpdate;
@@ -1332,51 +1324,6 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         // ================================================================
         // 🔗 ربط أرقام إضافية كنسخ ثانية كاملة من البوت (مؤسس فقط، حد أقصى 5)
         // ================================================================
-        if (text.startsWith('.ربط')) {
-            // ⚠️ كل رقم مربوط يشغّل نسخة مستقلة من هذا الملف وتستقبل نفس رسائل القروب،
-            // فلو نفّذنا هذا الأمر من كل الأرقام بنفس الوقت يصير سباق (نفس الرقم يحاول
-            // يترابط عدة مرات بالتوازي) وتطلع رسائل نجاح/فشل متضاربة. نخليه على الأساسي فقط.
-            if (!isPrimary) return;
-            const isInLinkCenter = LINK_CENTER_GROUP_ID && chatId === LINK_CENTER_GROUP_ID;
-            if (!isOwner(senderId) && !isInLinkCenter) {
-                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمؤسس فقط، أو لأي عضو داخل *مركز الربط* المخصص.' }, { quoted: message });
-                return;
-            }
-            const numArg = rawText.replace(/^\.ربط/, '').trim().replace(/[^0-9]/g, '');
-            if (!numArg || numArg.length < 10) {
-                await safeSend(sock, chatId, { text: '❌ اكتب رقم صحيح مع رمز الدولة بعد الأمر\nمثال: *.ربط 9665xxxxxxxx*' }, { quoted: message });
-                return;
-            }
-
-            const { getLinkedCount, MAX_LINKED, findByNumber, canAttemptLinkNow, getLinkCooldownRemaining } = require('./lib/linkedSessions');
-            if (findByNumber(numArg)) {
-                await safeSend(sock, chatId, { text: '⚠️ هذا الرقم مربوط بالبوت بالفعل.' }, { quoted: message });
-                return;
-            }
-            if (getLinkedCount() >= MAX_LINKED) {
-                await safeSend(sock, chatId, { text: `❌ وصلت للحد الأقصى (${MAX_LINKED} أرقام مربوطة).\n📌 فك رقم أول بـ *.فك_ربط <رقم>* أو شوف القائمة بـ *.الأرقام_المرتبطة*` }, { quoted: message });
-                return;
-            }
-            if (!canAttemptLinkNow()) {
-                const remainSec = Math.ceil(getLinkCooldownRemaining() / 1000);
-                await safeSend(sock, chatId, {
-                    text: `⏳ لازم تستنى شوي قبل ربط رقم جديد (باقي ~${remainSec} ثانية).\n📌 ربط عدة أرقام بسرعة من نفس السيرفر يزيد احتمال كشف واتساب للنشاط — الأفضل تربط رقم كل فترة، مو كلها دفعة وحدة.`
-                }, { quoted: message });
-                return;
-            }
-
-            await safeSend(sock, chatId, { text: `⏳ جاري إنشاء جلسة جديدة للرقم *${numArg}*...` }, { quoted: message });
-            try {
-                const { linkNewNumber } = require('./bot');
-                const code = await linkNewNumber(numArg, chatId, sock);
-                await safeSend(sock, chatId, {
-                    text: `🔑 *رمز الاقتران:*\n\n*${code}*\n\n📱 من واتساب الرقم *${numArg}*:\nالإعدادات ← الأجهزة المرتبطة ← ربط جهاز برقم الهاتف ← أدخل الرمز خلال 60 ثانية.\n\n✅ بمجرد ما يتصل، البوت يبلغك تلقائياً هنا.`
-                }, { quoted: message });
-            } catch (e) {
-                await safeSend(sock, chatId, { text: `❌ فشل الربط: ${e.message}` }, { quoted: message });
-            }
-            return;
-        }
 
         // ================================================================
         // 🔗 مركز الربط — تعيين قروب مخصص (مؤسس فقط)، بدون أي رقم.
@@ -1384,66 +1331,24 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
         // .ربط <رقم> مباشرة (خارج هذا القروب تظل .ربط للمؤسس فقط).
         // نفس آلية .مركز العمليات بالضبط.
         // ================================================================
-        if (text.startsWith('.مركز الربط') || text.startsWith('.مركز_الربط')) {
-            if (!isOwner(senderId)) {
-                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمؤسس فقط' }, { quoted: message });
-                return;
-            }
-            if (!isGroup) {
-                await safeSend(sock, chatId, { text: '❌ هذا الأمر فقط للمجموعات' }, { quoted: message });
-                return;
-            }
-            LINK_CENTER_GROUP_ID = chatId;
-            fs.writeFileSync(LINK_CENTER_FILE, chatId);
-            await safeSend(sock, chatId, {
-                text: '✅ *تم تعيين هذه المجموعة كمركز للربط*\n🔗 من الحين أي عضو هنا يقدر يستخدم *.ربط <رقم>* و *.فك_ربط <رقم>* مباشرة بدون ما يحتاج يكون مؤسس أو نخبة.'
-            }, { quoted: message });
-            return;
-        }
 
-        if (text.startsWith('.فك_ربط') || text.startsWith('.فك ربط')) {
-            // نفس سبب حاجز .ربط أعلاه — منع تنفيذ الأمر بالتوازي من كل الأرقام المربوطة.
+
+        // 🌐 رابط صفحة الربط (المؤسس فقط، ويتبعث في الخاص)
+        if (text === '.تنصيب' || text === '.تنصيب_ريست' || text === '.تنصيب ريست') {
             if (!isPrimary) return;
-            const isInLinkCenter = LINK_CENTER_GROUP_ID && chatId === LINK_CENTER_GROUP_ID;
-            if (!isOwner(senderId) && !isInLinkCenter) {
-                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمؤسس فقط، أو لأي عضو داخل *مركز الربط* المخصص.' }, { quoted: message });
+            if (!isOwner(senderId)) {
+                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمؤسس فقط.' }, { quoted: message });
                 return;
             }
-            // 🔢 فك الربط بالترتيب (نفس ترتيب قائمة .الأرقام_المرتبطة): .فك_ربط 2  أو  .فك_ربط ترتيب 2
-            // وبالرقم الكامل كما قبل: .فك_ربط 9665xxxxxxxx
-            const { findByNumber, removeLinkedSession, listLinkedSessions } = require('./lib/linkedSessions');
-            const { activeLinkedSocks } = require('./bot');
-            const _rest = rawText.replace(/^\.فك[_ ]ربط/, '').trim().replace(/\s*(ترتيب|رقم|ازل)\s*/g, ' ').trim();
-            const _tok = _rest.split(/\s+/).filter(Boolean);
-            const _tokNum = (_tok[0] || '').replace(/[^0-9]/g, '');
-            if (!_tokNum) {
-                await safeSend(sock, chatId, { text: '❌ اكتب الترتيب أو الرقم\nمثال: *.فك_ربط 2* (حسب ترتيب القائمة)\nأو: *.فك_ربط 9665xxxxxxxx*' }, { quoted: message });
+            const web = require('./lib/linkWeb');
+            const reset = text !== '.تنصيب';
+            const url = reset ? web.resetLink() : web.getLink();
+            if (!url) {
+                await safeSend(sock, chatId, { text: '⏳ صفحة الربط مازالت تشعل، عاود بعد شوية.' }, { quoted: message });
                 return;
             }
-            // نفس فلتر القائمة: الأرقام الشغالة بس
-            const _visible = listLinkedSessions().filter(se => se.status !== 'logged_out' && se.folder && fs.existsSync(path.join(se.folder, 'creds.json')));
-            let numArg = _tokNum;
-            if (_tokNum.length <= 2) {
-                const picked = _visible[parseInt(_tokNum, 10) - 1];
-                if (!picked) {
-                    await safeSend(sock, chatId, { text: `❌ الترتيب ${_tokNum} مو موجود في القائمة (عندك ${_visible.length} رقم). اكتب *.الأرقام_المرتبطة* عشان تشوف الترتيب.` }, { quoted: message });
-                    return;
-                }
-                numArg = picked.number;
-            }
-            const _entry = findByNumber(numArg);
-            if (!_entry) {
-                await safeSend(sock, chatId, { text: '⚠️ هذا الرقم مو مربوط بالبوت.' }, { quoted: message });
-                return;
-            }
-            try {
-                const linkedSock = activeLinkedSocks[numArg];
-                if (linkedSock) await linkedSock.logout().catch(() => {});
-            } catch (e) {}
-            removeLinkedSession(numArg);
-            const sessFolder = _entry.folder || path.join('.', 'sessions', numArg);
-            try { fs.rmSync(sessFolder, { recursive: true, force: true }); } catch (e) {}
-            await safeSend(sock, chatId, { text: `✅ تم فك ربط الرقم *${numArg}* (كان رقم ${_tokNum.length <= 2 ? _tokNum : 'بالرقم'} بالقائمة).` }, { quoted: message });
+            await safeSend(sock, isGroup ? senderId : chatId, { text: `${reset ? '♻️ رابط جديد، القديم ما بقاش يخدم' : '🔗 رابط الربط'}:\n${url}` });
+            if (isGroup) await safeSend(sock, chatId, { text: '📩 بعثتلك الرابط في الخاص.' }, { quoted: message });
             return;
         }
 
@@ -1511,39 +1416,6 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
             return;
         }
 
-        if (text.startsWith('.نقل_اساسي') || text.startsWith('.نقل اساسي')) {
-            if (!isOwner(senderId)) {
-                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمؤسس فقط.' }, { quoted: message });
-                return;
-            }
-            const numArg = rawText.replace(/^\.نقل[_ ]اساسي/, '').trim().replace(/[^0-9]/g, '');
-            if (!numArg) {
-                await safeSend(sock, chatId, { text: '❌ اكتب الرقم الثانوي اللي تبي تنقل له الصلاحية الأساسية\nمثال: *.نقل_اساسي 9665xxxxxxxx*' }, { quoted: message });
-                return;
-            }
-            const { activeLinkedSocks, transferPrimary } = require('./bot');
-            if (!activeLinkedSocks[numArg]) {
-                await safeSend(sock, chatId, { text: '⚠️ هذا الرقم مو مربوط ومتصل حالياً — تأكد إنه ضمن *.الأرقام_المرتبطة* وحالته 🟢 متصل.' }, { quoted: message });
-                return;
-            }
-            await safeSend(sock, chatId, { text: `⏳ جاري نقل الصلاحية الأساسية إلى الرقم *${numArg}*...` }, { quoted: message });
-            try {
-                const result = await transferPrimary(numArg);
-                if (!result.ok) {
-                    const msgs = {
-                        not_connected: '⚠️ الرقم مو متصل حالياً.',
-                        busy: '⏳ فيه عملية نقل/إصلاح ثانية شغالة الحين، حاول بعد شوي.'
-                    };
-                    await safeSend(sock, chatId, { text: msgs[result.reason] || '❌ فشلت عملية النقل.' }, { quoted: message });
-                    return;
-                }
-                await safeSend(sock, chatId, { text: `✅ تم بدء نقل الصلاحية الأساسية للرقم *${numArg}*. راقب سجلات الكونسول للتأكد من نجاح الاتصال.` }, { quoted: message });
-            } catch (e) {
-                await safeSend(sock, chatId, { text: `❌ فشلت عملية النقل: ${e.message}` }, { quoted: message });
-            }
-            return;
-        }
-
         // ================================================================
         // ⚙️ وضع البوت — سرعة / متوازن / حماية قصوى (مؤسس فقط)
         // .وضع البوت              ← يعرض الوضع الحالي وشرح كل وضع
@@ -1571,7 +1443,7 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
                 if (!result.ok) {
                     const msgs = {
                         not_linked: '⚠️ هذا الرقم مو مربوط بالبوت أصلاً.',
-                        not_connected: '⚠️ الرقم مو متصل حالياً بالذاكرة (يمكن مسجل خروج) — جرّب تربطه من جديد بـ *.ربط*.',
+                        not_connected: '⚠️ الرقم مو متصل حالياً بالذاكرة (يمكن مسجل خروج) — جرّب تربطه من جديد من صفحة الربط.',
                         busy: '⏳ فيه عملية نقل/إصلاح ثانية شغالة الحين، حاول بعد شوي.'
                     };
                     await safeSend(sock, chatId, { text: msgs[result.reason] || '❌ فشلت عملية الإصلاح.' }, { quoted: message });

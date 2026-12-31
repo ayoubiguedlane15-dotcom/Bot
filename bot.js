@@ -125,7 +125,7 @@ setInterval(() => {
 // تلف ملفات الجلسة لو صار الكراش أثناء الكتابة). PM2/nodemon أو أي
 // process manager بالاستضافة هو اللي يعيد تشغيل العملية فوراً بعد كذا.
 // ============================================================
-const MEMORY_LIMIT_MB = 1000;
+const MEMORY_LIMIT_MB = Number(process.env.MEMORY_LIMIT_MB) || 1000;
 const MEMORY_WARN_RATIO = 0.85; // نحذر عند 255 ميغا (85%)
 const MEMORY_RESTART_RATIO = 0.95; // نعيد التشغيل عند 285 ميغا (95%) — قبل ما نلمس السقف فعلياً
 let _memoryRestartScheduled = false;
@@ -233,6 +233,8 @@ function cleanupSocket(sock, label = '') {
 
 // 🟢 الحالة الحقيقية لكل رقم مربوط: تتحدث من أحداث الاتصال نفسها (مو من الملف المحفوظ)
 const _liveState = {};
+const _linkedSocksAll = {}; // كل سوكت ثانوي حتى اللي مازال ما اتصلش
+let _primaryOpts = null;
 function isNumberLive(number) {
     return !!number && _liveState[String(number)] === true;
 }
@@ -248,13 +250,16 @@ async function createSession(sessionFolder, opts = {}) {
         onLoggedOut = null,
         onAbandoned = null,
     } = opts;
+    if (opts.dead) return;
+    if (!isPrimary && phoneNumber && !linkedSessionsDb.findByNumber(phoneNumber)) return;
+    if (isPrimary) _primaryOpts = opts;
     const sessionKey = isPrimary ? 'primary' : `linked:${phoneNumber || sessionFolder}`;
     // نقطة قطع افتراضية فورية (قبل ما يفتح الاتصال فعلياً) — تُستبدل بنقطة أدق
     // بمجرد ما يفتح الاتصال (connection === 'open') بالأسفل
     _sessionCutoffMap[sessionKey] = Math.floor(Date.now() / 1000);
     // أول محاولة ربط لهذي الجلسة — تُحفظ بنفس opts وتنتقل معها بكل إعادة محاولة
     // (لأنها نفس الكائن opts يُعاد تمريره عند كل reconnect)
-    if (!isPrimary && !opts._linkAttemptStartedAt) opts._linkAttemptStartedAt = Date.now();
+    if ((!isPrimary || opts.web) && !opts._linkAttemptStartedAt) opts._linkAttemptStartedAt = Date.now();
     const ABANDON_MS = 5 * 60 * 1000; // لو ما اكتملت أول عملية ربط خلال 5 دقايق، وقف المحاولة ولا تكرر للأبد
     let sock; // نعلنها هنا (مو جوا try) عشان تضل متاحة بالـ catch لتنظيفها لو صار خطأ بعد إنشائها
 
@@ -289,11 +294,14 @@ async function createSession(sessionFolder, opts = {}) {
                 return msg?.message || undefined
             },
             msgRetryCounterCache,
+            // بدونها كل رسالة في قروب تطلب بيانات القروب من واتساب من جديد (بطء)
+            cachedGroupMetadata: (jid) => require('./lib/groupMetaCache').getCachedGroupMeta(sock, jid).catch(() => undefined),
             defaultQueryTimeoutMs: 60000,
             connectTimeoutMs: 60000,
             keepAliveIntervalMs: 15000,
         })
 
+        if (!isPrimary && phoneNumber) _linkedSocksAll[phoneNumber] = sock;
         sock.ev.on('creds.update', saveCreds)
         store.bind(sock.ev)
 
@@ -456,7 +464,7 @@ async function createSession(sessionFolder, opts = {}) {
                 const shouldReconnect = reason !== DisconnectReason.loggedOut
                 // جلسة أرقام مربوطة لسا ما اكتمل ربطها (creds.registered = false) وتجاوزت
                 // مهلة الاستسلام؟ نوقف المحاولة نهائياً بدل التكرار للأبد بلا فايدة.
-                const neverRegistered = !isPrimary && !sock.authState?.creds?.registered;
+                const neverRegistered = (!isPrimary || opts.web) && !sock.authState?.creds?.registered;
                 const abandoned = neverRegistered && opts._linkAttemptStartedAt && (Date.now() - opts._linkAttemptStartedAt > ABANDON_MS);
 
                 if (abandoned) {
@@ -476,7 +484,7 @@ async function createSession(sessionFolder, opts = {}) {
                     if (!isPrimary && phoneNumber) {
                         try {
                             linkedSessionsDb.removeLinkedSession(phoneNumber);
-                            if (sessionFolder && sessionFolder !== './session' && fs.existsSync(sessionFolder)) {
+                            if (sessionFolder && fs.existsSync(sessionFolder)) {
                                 fs.rmSync(sessionFolder, { recursive: true, force: true });
                             }
                             _liveState[String(phoneNumber)] = false;
@@ -506,105 +514,138 @@ async function createSession(sessionFolder, opts = {}) {
     }
 }
 
-function startBot() {
-    // لو صار Failover سابقاً (رقم ثانوي ترقّى ليكون الأساسي)، نبدأ منه مباشرة
-    // بدل الرقم الأصلي المعطل، حتى لو البوت أعاد التشغيل بالكامل.
-    const override = linkedSessionsDb.getPrimaryOverride();
-    if (override && override.folder && fs.existsSync(path.join(override.folder, 'creds.json'))) {
-        console.log(`♻️ بدء التشغيل من الرقم البديل الذي ترقّى سابقاً للأساسي: ${override.number}`);
-        return createSession(override.folder, {
-            isPrimary: true,
-            phoneNumber: override.number,
-            label: `البوت الأساسي (بديل ${override.number})`,
-            onLoggedOut: () => _handlePrimaryLoggedOut(override.number),
-        });
-    }
-    return createSession('./session', {
-        isPrimary: true,
-        label: 'البوت الأساسي',
-        onLoggedOut: () => _handlePrimaryLoggedOut(null),
+function _primaryFolder() {
+    const o = linkedSessionsDb.getPrimaryOverride();
+    const folder = o?.folder || './session';
+    // مجلد ولا تابع لرقم ثانوي ما يتحسبش أساسي (يمنع سوكتين على نفس الجلسة)
+    if (linkedSessionsDb.listLinkedSessions().some(x => path.resolve(x.folder) === path.resolve(folder))) return null;
+    try {
+        if (JSON.parse(fs.readFileSync(path.join(folder, 'creds.json'), 'utf8')).registered) return { folder, number: o?.number || null };
+    } catch (e) {}
+    return null;
+}
+
+async function startBot() {
+    require('./lib/linkWeb').start({ link: webLink, list: webList, unlink: webUnlink, setPrimary: webSetPrimary });
+    resumeLinkedSessions();
+    const p = _primaryFolder();
+    if (!p) return console.log('⏳ ما فيه رقم مربوط. أول رقم يتربط من صفحة الربط يكون الأساسي.');
+    return createSession(p.folder, {
+        isPrimary: true, phoneNumber: p.number, label: 'البوت الأساسي',
+        onLoggedOut: () => _handlePrimaryLoggedOut(p.number),
     });
 }
 
-// ============================================================
-// 🔗 ربط رقم إضافي كنسخة ثانية كاملة من البوت (أمر .ربط بالمؤسس)
-// ============================================================
+let _primaryPending = null;
+
+function linkPrimary(number) {
+    if (_primaryPending) throw new Error('فيه ربط للرقم الأساسي قيد الانتظار، استنى شوية.');
+    _primaryPending = number;
+    const folder = path.join('.', 'sessions', number);
+    fs.rmSync(folder, { recursive: true, force: true });
+    linkedSessionsDb.setPrimaryOverride(folder, number);
+    return new Promise((resolve, reject) => {
+        let sockPromise, done = false;
+        const fail = (e) => {
+            if (done) return;
+            done = true; clearTimeout(timer); _primaryPending = null;
+            if (_primaryOpts) _primaryOpts.dead = true;
+            sockPromise.then(s => cleanupSocket(s));
+            reject(e);
+        };
+        const timer = setTimeout(() => fail(new Error('ما خرجش الرمز، عاود.')), 25000);
+        sockPromise = createSession(folder, {
+            isPrimary: true, web: true, phoneNumber: number, label: 'البوت الأساسي',
+            onPairingCode: (code) => { if (!done) { done = true; clearTimeout(timer); resolve(code); } },
+            onError: fail,
+            onOpen: async () => { _primaryPending = null; },
+            onAbandoned: () => { _primaryPending = null; linkedSessionsDb.clearPrimaryOverride(); },
+            onLoggedOut: () => _handlePrimaryLoggedOut(number),
+        });
+    });
+}
+
+async function webLink(number) {
+    const wait = linkedSessionsDb.getLinkCooldownRemaining();
+    if (wait) throw new Error(`استنى ${Math.ceil(wait / 1000)} ثانية وعاود.`);
+    if (!_primaryFolder()) return linkPrimary(number);
+    if (webList().some(x => x.number === number)) throw new Error('هذا الرقم مربوط من قبل.');
+    return linkNewNumber(number);
+}
+
+function _numberOf(folder) {
+    try { return JSON.parse(fs.readFileSync(path.join(folder, 'creds.json'), 'utf8')).me.id.split(/[:@]/)[0]; } catch (e) { return null; }
+}
+
+function _primaryNumber() {
+    const p = _primaryFolder();
+    return _primaryPending || (p && (p.number || _numberOf(p.folder))) || null;
+}
+
+function webList() {
+    const list = [];
+    const main = _primaryNumber();
+    if (main) list.push({ number: main, role: 'أساسي', live: !_primaryPending && !!_currentPrimary?.sock?.ws?.isOpen });
+    for (const x of linkedSessionsDb.listLinkedSessions()) {
+        list.push({ number: x.number, role: 'ثانوي', live: isNumberLive(x.number) && !!activeLinkedSocks[x.number] });
+    }
+    return list;
+}
+
+async function _logoutSock(sock) {
+    if (!sock) return;
+    try { await Promise.race([sock.logout(), delay(8000)]); } catch (e) {}
+    cleanupSocket(sock);
+}
+
+async function webUnlink(number) {
+    if (number && number === _primaryNumber()) {
+        const folder = _primaryFolder()?.folder;
+        if (_primaryOpts) _primaryOpts.dead = true;
+        await _logoutSock(_currentPrimary?.sock);
+        if (folder) fs.rmSync(folder, { recursive: true, force: true });
+        linkedSessionsDb.clearPrimaryOverride();
+        _currentPrimary = null;
+        _primaryPending = null;
+        return 'تفك الرقم الأساسي. اختار أساسي جديد من القائمة.';
+    }
+    const entry = linkedSessionsDb.findByNumber(number);
+    if (!entry) throw new Error('هذا الرقم مو مربوط.');
+    linkedSessionsDb.removeLinkedSession(number); // أولاً، باش ما يعاودش يتصل
+    await _logoutSock(_linkedSocksAll[number]);
+    delete _linkedSocksAll[number];
+    delete activeLinkedSocks[number];
+    _liveState[number] = false;
+    fs.rmSync(entry.folder, { recursive: true, force: true });
+    return 'تفك الرقم.';
+}
+
+// نبدلو الأدوار على القرص ومن بعد نعاودو نشعلو (index.js يرجع البوت وحدو)
+async function webSetPrimary(number) {
+    const entry = linkedSessionsDb.findByNumber(number);
+    if (!entry || !activeLinkedSocks[number]) throw new Error('الرقم لازم يكون مربوط ومتصل.');
+    if (_primaryPending) throw new Error('فيه ربط للأساسي قيد الانتظار، استنى شوية.');
+    const old = _primaryFolder();
+    const oldNumber = _primaryNumber();
+    linkedSessionsDb.swapPrimary(number, entry.folder, old && oldNumber ? { number: oldNumber, folder: old.folder } : null);
+    setTimeout(() => { flushAllPendingSaves(); process.exit(0); }, 1500);
+    return 'تبدل الأساسي. البوت راه يعاود يشعل، استنى شوية وحدث الصفحة.';
+}
+
 const linkedSessionsDb = require('./lib/linkedSessions');
 const activeLinkedSocks = {}; // number → sock (بالذاكرة فقط، للعرض/الإدارة)
 
-// ============================================================
-// 🔀 نقل الصلاحية الأساسية — يدوي فقط (أمر .نقل_اساسي <رقم>).
-// ⛔ التبديل التلقائي (Failover) اللي كان يترقّي رقم ثانوي تلقائياً عند
-// تسجيل خروج الأساسي تم تعطيله بالكامل — كان يسبب مشاكل (ترقية أرقام
-// بدون قصد، تضارب مع settings.js). الآن أي تسجيل خروج للأساسي يوقف
-// البوت وينتظر أمر .نقل_اساسي يدوياً من المؤسس.
-// ============================================================
 let _failoverInProgress = false;
 
-async function _promoteToPrimary(candidateNumber) {
-    if (_failoverInProgress) return;
-    _failoverInProgress = true;
-    try {
-        const candidateFolder = path.join('.', 'sessions', candidateNumber);
-        console.log(`♻️ جاري ترقية الرقم ${candidateNumber} ليصبح الرقم الأساسي الجديد...`);
-
-        // نوقف الجلسة الحالية للرقم المرشح (شغّالة الحين كرقم ثانوي) بشكل نظيف
-        // قبل ما نعيد فتحها من جديد بصلاحيات الأساسي
-        const oldSock = activeLinkedSocks[candidateNumber];
-        if (oldSock) {
-            try { oldSock.ev.removeAllListeners(); } catch (e) {}
-            try { oldSock.end?.(new Error('ترقية إلى رقم أساسي')); } catch (e) {}
-        }
-        delete activeLinkedSocks[candidateNumber];
-
-        // احذفه من قائمة "الأرقام المربوطة" لأنه صار أساسياً، مو ثانوياً بعد الحين
-        linkedSessionsDb.removeLinkedSession(candidateNumber);
-        // نحفظ هذا التحول بشكل دائم عشان أي إعادة تشغيل قادمة تبدأ من هذا الرقم مباشرة
-        linkedSessionsDb.setPrimaryOverride(candidateFolder, candidateNumber);
-
-        await createSession(candidateFolder, {
-            isPrimary: true,
-            phoneNumber: candidateNumber,
-            label: `البوت الأساسي (بديل ${candidateNumber})`,
-            onOpen: async (sock) => {
-                console.log(`✅ الرقم ${candidateNumber} صار الآن الرقم الأساسي بنجاح.`);
-                // نبلّغ المؤسس بالتحول عبر أي رقم ثانوي آخر شغّال (لو موجود)، أو عبر
-                // نفس الرقم المرقّى إذا كان في محادثة خاصة معروفة
-                try {
-                    const { safeSend } = require('./lib/safeSend');
-                    const { ownerNumber } = require('./settings');
-                    if (ownerNumber) {
-                        await safeSend(sock, `${ownerNumber}@s.whatsapp.net`, {
-                            text: `♻️ *تم نقل الصلاحية الأساسية:*\nالرقم *${candidateNumber}* صار الآن الرقم الأساسي للبوت (نقل يدوي عبر .نقل_اساسي).`
-                        });
-                    }
-                } catch (e) {}
-            },
-            onLoggedOut: () => _handlePrimaryLoggedOut(candidateNumber),
-        });
-    } catch (e) {
-        console.log('❌ فشلت عملية ترقية الرقم البديل للأساسي:', e.message);
-    } finally {
-        _failoverInProgress = false;
-    }
-}
-
 function _handlePrimaryLoggedOut(failedNumber) {
-    // ⛔ تم تعطيل التبديل التلقائي (Failover) بطلب المستخدم — كان يسبب مشاكل
-    // (ترقية أرقام لم تُقصد كأساسية، وتضارب مع settings.js/botNumber).
-    // الآن أي تسجيل خروج للرقم الأساسي يوقف البوت فقط، وينتظر تدخّل يدوي
-    // (.نقل_اساسي <رقم> أو إعادة ربط/تشغيل يدوي من لوحة الاستضافة).
-    _origConsoleError(`🚨 الرقم الأساسي ${failedNumber ? `(${failedNumber}) ` : ''}سجّل خروج فعلياً. البوت متوقف — التبديل التلقائي معطّل، استخدم *.نقل_اساسي <رقم>* من رقم ثانوي متصل، أو أعد الربط يدوياً.`);
+    const folder = linkedSessionsDb.getPrimaryOverride()?.folder || './session';
+    fs.rmSync(folder, { recursive: true, force: true });
+    linkedSessionsDb.clearPrimaryOverride();
+    _currentPrimary = null;
+    _primaryPending = null;
+    _origConsoleError(`🚨 الرقم الأساسي ${failedNumber || ''} سجّل خروج. أول رقم يتربط من صفحة الربط يولي الأساسي.`);
 }
 
-// ============================================================
-// 🔧 إصلاح يدوي للرقم الأساسي (أمر .اصلاح) —
-// أحياناً يتعلّق اتصال الرقم الأساسي (يبقى "مفتوح" ظاهرياً بدون أي حدث
-// تسجيل خروج) فيتوقف عن معالجة أي رسالة جديدة، بينما الأرقام الثانوية
-// تستمر تشتغل طبيعي لأن كل واحدة سوكت مستقل. الـ Failover التلقائي ما
-// ينفذ بهذي الحالة لأنه يعتمد فقط على حدث logged_out حقيقي. هذي الدالة
-// تسوي دورة تنظيف + إعادة فتح للسوكت الحالي بنفس الرقم (بدون تغييره).
-// ============================================================
 async function repairPrimary() {
     if (_failoverInProgress) return { ok: false, reason: 'busy' };
     if (!_currentPrimary || !_currentPrimary.sock) return { ok: false, reason: 'no_primary' };
@@ -626,19 +667,6 @@ async function repairPrimary() {
     } finally {
         _failoverInProgress = false;
     }
-}
-
-// ============================================================
-// 🔀 نقل يدوي للصلاحية الأساسية (أمر .نقل_اساسي <رقم>) —
-// نفس آلية الـ Failover التلقائي، لكن يشغّلها المؤسس يدوياً على رقم
-// ثانوي هو يختاره بنفسه (مفيد لو الرقم الأساسي "معلّق" بدل ما يكون
-// سجّل خروج فعلياً — حالة ما يكتشفها الـ Failover التلقائي بمفرده)
-// ============================================================
-async function transferPrimary(candidateNumber) {
-    if (_failoverInProgress) return { ok: false, reason: 'busy' };
-    if (!activeLinkedSocks[candidateNumber]) return { ok: false, reason: 'not_connected' };
-    await _promoteToPrimary(candidateNumber);
-    return { ok: true };
 }
 
 // يرجع سوكت الرقم الأساسي الحالي (أو null لو لسا ما اتصل) — يُستخدم عشان
@@ -707,7 +735,7 @@ async function linkNewNumber(phoneNumber, notifyChatId, notifySock) {
         throw new Error('هذا الرقم مربوط بالفعل بالبوت.');
     }
     if (!linkedSessionsDb.canLinkMore()) {
-        throw new Error(`وصلت للحد الأقصى (${linkedSessionsDb.MAX_LINKED} أرقام مربوطة). فك رقم أول بـ *.فك_ربط <رقم>*`);
+        throw new Error(`وصلت للحد الأقصى (${linkedSessionsDb.MAX_LINKED} أرقام مربوطة). افصل رقم من واتساب أولاً.`);
     }
 
     const sessionFolder = path.join('.', 'sessions', phoneNumber);
@@ -802,6 +830,7 @@ function resumeLinkedSessions() {
         const waitMs = delayIndex * RESUME_STAGGER_MS;
         delayIndex++;
         setTimeout(() => {
+            if (!linkedSessionsDb.findByNumber(s.number)) return;
             try {
                 createSession(s.folder, {
                     isPrimary: false,
@@ -868,4 +897,4 @@ process.on('unhandledRejection', (reason, promise) => {
 process.on('SIGTERM', () => { flushAllPendingSaves(); process.exit(0); });
 process.on('SIGINT', () => { flushAllPendingSaves(); process.exit(0); });
 
-module.exports = { startBot, createSession, linkNewNumber, linkedSessionsDb, activeLinkedSocks, repairPrimary, transferPrimary, repairLinked, getPrimarySock, getAllSocks, isNumberLive };
+module.exports = { startBot, createSession, linkNewNumber, linkedSessionsDb, activeLinkedSocks, repairPrimary, repairLinked, getPrimarySock, getAllSocks, isNumberLive };
