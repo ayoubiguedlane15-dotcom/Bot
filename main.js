@@ -1347,8 +1347,8 @@ async function handleMessages(sock, messageUpdate, isPrimary = true) {
                 await safeSend(sock, chatId, { text: '⏳ صفحة الربط مازالت تشعل، عاود بعد شوية.' }, { quoted: message });
                 return;
             }
-            await safeSend(sock, isGroup ? senderId : chatId, { text: `${reset ? '♻️ رابط جديد، القديم ما بقاش يخدم' : '🔗 رابط الربط'}:\n${url}` });
-            if (isGroup) await safeSend(sock, chatId, { text: '📩 بعثتلك الرابط في الخاص.' }, { quoted: message });
+            // يرسل الرابط في نفس المكان اللي كتب فيه الأمر (القروب أو الخاص مباشرة)
+            await safeSend(sock, chatId, { text: `${reset ? '♻️ رابط جديد، القديم ما بقاش يخدم' : '🔗 رابط الربط'}:\n${url}` }, { quoted: message });
             return;
         }
 
