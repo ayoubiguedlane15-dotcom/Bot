@@ -45,7 +45,7 @@ async function handleAdminChange(sock, update, logsGroupId = null, logsSock = nu
             await safeSend(sock, id, { text: msg, mentions });
 
             // يرسل لمركز العمليات عند رفع أو سحب الإشراف
-            {
+            if (logsGroupId && logsGroupId !== id) {
                 const logsEmoji = action === 'promote' ? '🛡️' : '🔻';
                 const logsText = action === 'promote' ? 'رفع إشراف' : 'سحب إشراف';
                 const logsMsg = `${logsEmoji} *${logsText}*\n\n📌 المجموعة: ${groupName}\n👤 العضو: @${pNum}\n🔧 بواسطة: @${aNum}\n⏰ الوقت: ${time}`;
