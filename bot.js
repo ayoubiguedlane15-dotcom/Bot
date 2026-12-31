@@ -527,7 +527,7 @@ function _primaryFolder() {
 }
 
 async function startBot() {
-    require('./lib/linkWeb').start({ link: webLink, list: webList, unlink: webUnlink, setPrimary: webSetPrimary, getLog: () => require('./lib/activityLog').list(7) });
+    require('./lib/linkWeb').start({ link: webLink, list: webList, unlink: webUnlink, setPrimary: webSetPrimary });
     resumeLinkedSessions();
     const p = _primaryFolder();
     if (!p) return console.log('⏳ ما فيه رقم مربوط. أول رقم يتربط من صفحة الربط يكون الأساسي.');

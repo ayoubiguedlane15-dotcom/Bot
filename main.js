@@ -259,9 +259,15 @@ async function sweepBanAllSessions(targets, originSock = null) {
     return sweepBannedAcrossSessions({ socks, targets, kick: (s, gid, jid) => robustKick(s, gid, jid) });
 }
 
-// ========== سجل العمليات ==========
-// صار في لوحة الإدارة (آخر 7 أيام) بدل قروب مركز العمليات
-const LOGS_GROUP_ID = null;
+// ========== مركز العمليات ==========
+let LOGS_GROUP_ID = null;
+global.getOpsGroupId = () => LOGS_GROUP_ID; // يستخدمه قبول دخول المؤسس لتسجيل العملية بمركز العمليات
+const LOGS_FILE = path.join(__dirname, 'data', 'logs_group.txt');
+
+if (fs.existsSync(LOGS_FILE)) {
+    LOGS_GROUP_ID = fs.readFileSync(LOGS_FILE, 'utf8').trim();
+    console.log(`📋 مركز العمليات: ${LOGS_GROUP_ID}`);
+}
 
 // ========== مركز الربط ==========
 // قروب مخصص (يعيّنه المؤسس بـ .مركز الربط بدون رقم) — أي عضو داخل هذا
@@ -276,8 +282,10 @@ if (fs.existsSync(LINK_CENTER_FILE)) {
 }
 
 async function sendToLogs(sock, message, mentions = []) {
+    if (!LOGS_GROUP_ID) return;
     try {
-        await sendToOps({ content: { text: message, mentions } });
+        // من أي رقم عضو بقروب المركز (الرقم اللي شاف الحدث ممكن يكون مو عضو فيه)
+        await sendToOps({ logsGroupId: LOGS_GROUP_ID, content: { text: message, mentions }, preferredSock: sock });
     } catch (err) {
         console.error('فشل إرسال الإشعار:', err);
     }
@@ -1585,6 +1593,23 @@ ${list}
             await handleSona(sock, chatId, senderId, rawText, message);
             return;
         }
+        if (text.startsWith('.مركز العمليات')) {
+            if (!senderIsElite) {
+                await safeSend(sock, chatId, { text: '❌ هذا الأمر للمالك فقط' });
+                return;
+            }
+            
+            if (!isGroup) {
+                await safeSend(sock, chatId, { text: '❌ هذا الأمر فقط للمجموعات' });
+                return;
+            }
+            
+            LOGS_GROUP_ID = chatId;
+            fs.writeFileSync(LOGS_FILE, chatId);
+            await safeSend(sock, chatId, { text: '✅ *تم تعيين هذه المجموعة كمركز للعمليات*\n📋 سيتم إرسال جميع الإشعارات المهمة هنا.' });
+            return;
+        }
+
         // ================================================================
         // 🛰️ رفع/خفض إشراف عن بُعد من مركز العمليات — يشتغل على أي قروب
         // مضاف فيه أي رقم من أرقام البوت (الأساسي أو أي رقم مربوط)، بدون
@@ -1602,6 +1627,11 @@ ${list}
 
             if (!senderIsElite) {
                 await safeSend(sock, chatId, { text: '❌ هذا الأمر للمالك فقط' });
+                return;
+            }
+            const isInOpsCenter = LOGS_GROUP_ID && chatId === LOGS_GROUP_ID;
+            if (!isInOpsCenter) {
+                await safeSend(sock, chatId, { text: '❌ هذا الأمر يشتغل بس داخل *مركز العمليات* (عيّنه بـ .مركز العمليات).' }, { quoted: message });
                 return;
             }
 
