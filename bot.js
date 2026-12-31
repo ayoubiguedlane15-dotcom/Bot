@@ -374,7 +374,8 @@ async function createSession(sessionFolder, opts = {}) {
                 if (sock?.msgRetryCounterCache) sock.msgRetryCounterCache.clear()
 
                 const { handleMessages } = require('./main')
-                await handleMessages(sock, chatUpdate, isPrimary)
+                // كل الأرقام تعالج الأوامر بنفس الطريقة (كل رقم في قروباته)
+                await handleMessages(sock, chatUpdate, true)
             } catch (err) {
                 _origConsoleError(`⚠️ [${label}] خطأ أثناء معالجة الرسالة القادمة:`, err);
             }
@@ -393,7 +394,7 @@ async function createSession(sessionFolder, opts = {}) {
             try {
                 await botAdminProtection(sock, update)
                 const { handleGroupParticipantUpdate } = require('./main')
-                await handleGroupParticipantUpdate(sock, update, isPrimary)
+                await handleGroupParticipantUpdate(sock, update, true)
             } catch (err) {
                 _origConsoleError(`⚠️ [${label}] خطأ في تحديثات المجموعات:`, err);
             }
@@ -585,7 +586,7 @@ function _primaryNumber() {
 function webList() {
     const list = [];
     const main = _primaryNumber();
-    if (main) list.push({ number: main, role: 'أساسي', live: !_primaryPending && !!_currentPrimary?.sock?.ws?.isOpen });
+    if (main) list.push({ number: main, role: 'مربوط', live: !_primaryPending && !!_currentPrimary?.sock?.ws?.isOpen });
     for (const x of linkedSessionsDb.listLinkedSessions()) {
         list.push({ number: x.number, role: 'ثانوي', live: isNumberLive(x.number) && !!activeLinkedSocks[x.number] });
     }
